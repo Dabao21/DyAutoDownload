@@ -4,12 +4,19 @@ import json
 import os
 import random
 import re
+import stat
 import subprocess
 import sys
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
+from threading import BoundedSemaphore
 
 from flask import Response, abort, jsonify, redirect, render_template, request, send_file, url_for
+from imageio_ffmpeg import get_ffmpeg_exe
+from PIL import Image, ImageOps
 
 import ks_manager as legacy
 import ks_tasks as tasks
@@ -17,6 +24,8 @@ from ks_library import archive_paths, archive_root, db, excluded, folder_candida
 
 PAGE_SIZE = 50
 LIBRARY_ORDER = " ORDER BY a.favorite DESC,a.downloaded_count DESC,a.id"
+THUMBNAIL_SIZE = 256
+THUMBNAIL_WORKERS = BoundedSemaphore(2)
 
 
 def tracking_filter(args):
@@ -89,6 +98,52 @@ def online_archives(author_id):
         paths = archive_paths(conn, author_id)
     return {index: Path(path).resolve() for index, path in enumerate(paths)
             if Path(path).is_absolute() and Path(path).is_dir()}
+
+
+def media_path(author_id, filename):
+    index = request.args.get("archive", default=0, type=int)
+    if filename in (".", "..") or any(char in filename for char in "/\\:\x00"):
+        abort(404)
+    with db() as conn:
+        paths = archive_paths(conn, author_id)
+    if not 0 <= index < len(paths) or not Path(paths[index]).is_absolute():
+        abort(404)
+    path = Path(paths[index]) / filename
+    if path.suffix.lower() not in legacy.MEDIA_EXTS:
+        abort(404)
+    try:
+        info = path.lstat()
+    except OSError:
+        abort(404)
+    if not stat.S_ISREG(info.st_mode):
+        abort(404)
+    return path, info
+
+
+@lru_cache(maxsize=768)
+def thumbnail(path, modified, size):
+    # File timestamps and sizes keep cached previews in sync with replaced media.
+    with THUMBNAIL_WORKERS:
+        if path.suffix.lower() in legacy.VIDEO_EXTS:
+            frame = subprocess.run(
+                [get_ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-threads", "1",
+                 "-i", str(path), "-map", "0:v:0", "-an", "-frames:v", "1",
+                 "-filter_threads", "1", "-vf",
+                 f"scale={THUMBNAIL_SIZE}:{THUMBNAIL_SIZE}:force_original_aspect_ratio=decrease",
+                 "-c:v", "mjpeg", "-threads", "1", "-q:v", "6", "-f", "image2pipe", "pipe:1"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=8, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            if not frame:
+                raise ValueError("没有可用的视频画面")
+            return frame
+        with Image.open(path) as source:
+            source.draft("RGB", (THUMBNAIL_SIZE * 2, THUMBNAIL_SIZE * 2))
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
+            with BytesIO() as output:
+                image.convert("RGB").save(output, "JPEG", quality=76)
+                return output.getvalue()
 
 
 def job_link(task_id):
@@ -230,38 +285,57 @@ def register(app):
             return jsonify(items=[], message="归档目录未登记或当前离线")
         groups = {}
         for index, folder in folders.items():
-            for path in folder.iterdir():
-                suffix = path.suffix.lower()
-                if suffix not in legacy.MEDIA_EXTS or not path.is_file() or path.is_symlink():
-                    continue
-                key = re.sub(r"(?:_\d+|\(\d+\))$", "", path.stem) if suffix in legacy.PHOTO_EXTS else path.stem
-                groups.setdefault(key, []).append((index, path))
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        stem, suffix = os.path.splitext(entry.name)
+                        suffix = suffix.lower()
+                        if suffix not in legacy.MEDIA_EXTS or not entry.is_file(follow_symlinks=False):
+                            continue
+                        key = re.sub(r"(?:_\d+|\(\d+\))$", "", stem) if suffix in legacy.PHOTO_EXTS else stem
+                        groups.setdefault(key, []).append((index, entry.name, suffix in legacy.VIDEO_EXTS))
+            except OSError:
+                continue
         skip = set(request.args.getlist("skip"))
-        preferred = [paths for paths in groups.values() if any(p.name not in skip for _, p in paths)]
-        others = [paths for paths in groups.values() if all(p.name in skip for _, p in paths)] if len(preferred) < 9 else []
-        random.shuffle(preferred)
-        random.shuffle(others)
-        paths = [random.choice([item for item in group if item[1].name not in skip] or group)
-                 for group in (preferred + others)[:9]]
-        if len(paths) < 9:
-            chosen = set(paths)
-            pool = [path for group in groups.values() for path in group if path not in chosen]
-            random.shuffle(pool)
-            paths.extend(pool[:9-len(paths)])
-        return jsonify(items=[{"name": p.name, "url": url_for("ks_media", author_id=author_id, filename=p.name,
-                              archive=index),
-                               "video": p.suffix.lower() in legacy.VIDEO_EXTS} for index, p in paths])
+        preferred, others = [], []
+        for group in groups.values():
+            fresh = [item for item in group if item[1] not in skip]
+            (preferred if fresh else others).append(fresh or group)
+        selected = random.sample(preferred, min(9, len(preferred)))
+        selected.extend(random.sample(others, min(9 - len(selected), len(others))))
+        files = [random.choice(group) for group in selected]
+        if len(files) < 9:
+            chosen = set(files)
+            pool = [item for group in groups.values() for item in group if item not in chosen]
+            files.extend(random.sample(pool, min(9 - len(files), len(pool))))
+        return jsonify(items=[
+            {"name": name, "video": video,
+             "url": url_for("ks_media", author_id=author_id, filename=name, archive=index),
+             "thumbnail": url_for("ks_thumbnail", author_id=author_id, filename=name, archive=index)}
+            for index, name, video in files
+        ])
 
     @app.get("/library/media/<author_id>/<filename>")
     def ks_media(author_id, filename):
-        folders = online_archives(author_id)
-        index = request.args.get("archive", default=0, type=int)
-        if index not in folders or filename in (".", "..") or Path(filename).name != filename:
+        path, _ = media_path(author_id, filename)
+        try:
+            return send_file(path, conditional=True)
+        except OSError:
             abort(404)
-        path = folders[index] / filename
-        if path.suffix.lower() not in legacy.MEDIA_EXTS or path.is_symlink() or not path.is_file():
+
+    @app.get("/library/thumbnail/<author_id>/<filename>")
+    def ks_thumbnail(author_id, filename):
+        path, info = media_path(author_id, filename)
+        try:
+            etag = sha256(os.fsencode(f"{path}:{info.st_mtime_ns}:{info.st_size}")).hexdigest()
+            if etag in request.if_none_match:
+                response = Response(status=304)
+                response.set_etag(etag)
+                return response
+            jpeg = thumbnail(path, info.st_mtime_ns, info.st_size)
+        except (OSError, ValueError, RuntimeError, Image.DecompressionBombError, subprocess.SubprocessError):
             abort(404)
-        return send_file(path, conditional=True)
+        return send_file(BytesIO(jpeg), mimetype="image/jpeg", etag=etag)
 
     @app.post("/api/library/open/<author_id>")
     def ks_open_folder(author_id):
@@ -289,16 +363,29 @@ def register(app):
         folder = folder_for(author_id)
         files = []
         for index, archive in online_archives(author_id).items():
-            for path in archive.iterdir():
-                if path.suffix.lower() in legacy.MEDIA_EXTS and path.is_file() and not path.is_symlink():
-                    files.append({"name":path.name,"stem":path.stem,"url":url_for("ks_media",author_id=author_id,filename=path.name,archive=index),
-                                  "video":path.suffix.lower() in legacy.VIDEO_EXTS,
-                                  "modified":path.stat().st_mtime})
+            try:
+                with os.scandir(archive) as entries:
+                    for entry in entries:
+                        if os.path.splitext(entry.name)[1].lower() not in legacy.MEDIA_EXTS:
+                            continue
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(info.st_mode):
+                            files.append((info.st_mtime, index, entry.name))
+            except OSError:
+                continue
         order = "old" if request.args.get("order") == "old" else "new"
-        files.sort(key=lambda f: f["modified"], reverse=order == "new")
+        files.sort(key=lambda f: f[0], reverse=order == "new")
         page = max(1, request.args.get("page", default=1, type=int))
         file_count = len(files)
-        files = files[(page-1)*60:page*60]
+        files = [
+            {"name": name, "video": os.path.splitext(name)[1].lower() in legacy.VIDEO_EXTS,
+             "url": url_for("ks_media", author_id=author_id, filename=name, archive=index),
+             "thumbnail": url_for("ks_thumbnail", author_id=author_id, filename=name, archive=index)}
+            for _, index, name in files[(page-1)*60:page*60]
+        ]
         with db() as conn:
             identity["aliases"] = [r[0] for r in conn.execute(
                 "SELECT id FROM ks_alias WHERE author_id=? ORDER BY kind,id", (author_id,))]

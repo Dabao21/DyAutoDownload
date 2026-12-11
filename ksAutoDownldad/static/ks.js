@@ -73,8 +73,9 @@
     if (!button) return;
     if (button.hasAttribute("data-refresh")) {
       const grid = button.closest("article").querySelector(".media-grid");
-      grid.dataset.loaded = "";
-      await loadPreviews(grid);
+      pendingPreviews.delete(grid);
+      pendingPreviews.set(grid, true);
+      queuePreviews();
       return;
     }
     if (button.hasAttribute("data-close")) {
@@ -93,53 +94,89 @@
     }
   });
 
+  const pendingPreviews = new Map();
+  const activePreviews = new Set();
+  const maxPreviewLists = 2;
+
+  function queuePreviews() {
+    for (const [grid, refresh] of pendingPreviews) {
+      if (activePreviews.size >= maxPreviewLists) break;
+      pendingPreviews.delete(grid);
+      if (activePreviews.has(grid) || (!refresh && grid.dataset.loaded)) continue;
+      activePreviews.add(grid);
+      loadPreviews(grid).finally(() => {
+        activePreviews.delete(grid);
+        queuePreviews();
+      });
+    }
+  }
+
   async function loadPreviews(grid) {
-    if (grid.dataset.loaded) return;
-    grid.dataset.loaded = "1";
+    const refresh = grid.closest("article").querySelector("[data-refresh]");
+    refresh.disabled = true;
     try {
       const query = new URLSearchParams();
       grid.querySelectorAll("button").forEach(button => query.append("skip", button.title));
       const response = await api("/api/library/previews/" + encodeURIComponent(grid.dataset.author) + "?" + query);
-      grid.replaceChildren();
+      const tiles = document.createDocumentFragment();
       for (const item of response.items) {
         const button = document.createElement("button");
         button.type = "button";
         button.title = item.name;
-        const media = document.createElement(item.video ? "video" : "img");
-        media.src = item.url;
-        if (item.video) {
-          media.muted = true;
-          media.preload = "auto";
-          media.addEventListener("loadedmetadata", () => {
-            if (media.duration > 0.1) media.currentTime = Math.min(0.25, media.duration / 2);
-          }, {once:true});
-          media.addEventListener("error", () => media.replaceWith(document.createTextNode("播放视频")), {once:true});
-        }
-        else { media.loading = "lazy"; media.alt = item.name; }
-        button.append(media);
-        button.onclick = () => openPreview(item.url, item.video);
-        grid.append(button);
+        button.dataset.mediaUrl = item.url;
+        if (item.video) button.dataset.video = "";
+        button.append(previewImage(item.thumbnail, item.name));
+        tiles.append(button);
       }
-      if (!response.items.length) grid.textContent = response.message || "没有媒体预览";
-    } catch (error) { grid.textContent = error.message; }
+      grid.replaceChildren(response.items.length ? tiles : (response.message || "没有媒体预览"));
+    } catch (error) {
+      if (!grid.querySelector("button")) grid.textContent = "预览加载失败";
+      message(error.message, true);
+    } finally {
+      grid.dataset.loaded = "1";
+      refresh.disabled = false;
+    }
+  }
+
+  function previewImage(url, label) {
+    const image = document.createElement("img");
+    image.alt = label;
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.src = url;
+    return image;
   }
 
   document.getElementById("preview-dialog")?.addEventListener("close", event => {
     event.target.querySelector("div").replaceChildren();
   });
 
-  const timeline = document.querySelector(".timeline");
-  timeline?.addEventListener("click", event => {
-    const preview = event.target.closest("button")?.querySelector("img,video");
-    if (preview) openPreview(preview.src, preview.tagName === "VIDEO");
+  document.addEventListener("click", event => {
+    const tile = event.target.closest("button[data-media-url]");
+    if (tile) openPreview(tile.dataset.mediaUrl, tile.hasAttribute("data-video"));
   });
+  document.addEventListener("error", event => {
+    const image = event.target;
+    if (!image.matches?.("button[data-media-url] img")) return;
+    image.replaceWith(document.createTextNode(
+      image.closest("button").hasAttribute("data-video") ? "播放视频" : "查看原图"
+    ));
+  }, true);
+
   const mediaGrid = [...document.querySelectorAll(".media-grid:not(.timeline)")];
   if ("IntersectionObserver" in window) {
-    const observer = new IntersectionObserver(entries => entries.forEach(item => {
-      if (item.isIntersecting) { loadPreviews(item.target); observer.unobserve(item.target); }
-    }), {rootMargin: "250px"});
+    const observer = new IntersectionObserver(entries => {
+      for (const {target, isIntersecting} of entries) {
+        if (target.dataset.loaded || activePreviews.has(target) || pendingPreviews.get(target)) continue;
+        if (isIntersecting) pendingPreviews.set(target, false);
+        else pendingPreviews.delete(target);
+      }
+      queuePreviews();
+    });
     mediaGrid.forEach(grid => observer.observe(grid));
-  } else mediaGrid.forEach(loadPreviews);
+  } else {
+    for (const grid of mediaGrid) grid.textContent = "点击「换一组」加载预览";
+  }
 
   document.getElementById("inspect-folders")?.addEventListener("click", async () => {
     try {

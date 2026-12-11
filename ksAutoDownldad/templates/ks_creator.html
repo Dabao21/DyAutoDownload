@@ -13,9 +13,8 @@
 <section><h2>作品时间轴</h2>
 <div class="row"><a href="?order={{ 'old' if order == 'new' else 'new' }}">{{ '改为最早修改优先' if order == 'new' else '改为最近修改优先' }}</a></div>
 <div class="media-grid timeline" data-author="{{ author.id }}">
-{% for file in files %}<button type="button" data-name="{{ file.name }}" data-time="{{ file.modified }}" title="{{ file.name }}">
-  {% if file.video %}<video muted preload="metadata" src="{{ file.url }}"></video>{% else %}<img loading="lazy" src="{{ file.url }}" alt="{{ file.name }}">{% endif %}
-  <small>{{ file.name }}</small>
+{% for file in files %}<button type="button" data-media-url="{{ file.url }}" {% if file.video %}data-video{% endif %} title="{{ file.name }}">
+  <img loading="lazy" decoding="async" src="{{ file.thumbnail }}" alt="{{ file.name }}">
 </button>{% else %}<p>当前目录没有可预览的媒体文件。</p>{% endfor %}
 </div>
 <div class="row pages">
@@ -36,9 +35,4 @@
 {% else %}<tr><td colspan="4">旧归档尚未补齐作品 ID 记录，作品可先从上方时间轴浏览。</td></tr>{% endfor %}
 </tbody></table></section>
 <dialog id="preview-dialog"><button type="button" data-close>关闭</button><div></div></dialog>
-<script>
-document.querySelectorAll(".timeline video").forEach(video=>video.addEventListener("loadedmetadata",()=>{
- if(video.duration>0.1)video.currentTime=Math.min(.25,video.duration/2);
-},{once:true}));
-</script>
 {% endblock %}
