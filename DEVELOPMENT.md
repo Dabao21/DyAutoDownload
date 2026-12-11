@@ -116,7 +116,7 @@ flowchart LR
 | `authors` | `author_id` | 昵称、`sec_uid`、目录、作品数、统计、待确认标记都在这一行。`last_checked` 当前主要由成功下载触发更新，扫描导入时也可能由目录时间初始化 |
 | `works` | `aweme_id` | 一条抖音作品对应一行，含 `author_id`、类型、发布时间、下载时间及一个文件路径。图集虽有多个文件，路径字段只保留最后被写入的那一个 |
 | `system_config` | `key` | 配置值按文本存储。`skip_downloaded_days` 默认 3，`works_confirm_threshold` 默认 500 |
-| `dy_data.txt` | `USER_DATA = [...]` | 带变量名前缀的 JSON 列表。每处理一个博主就追加提取结果，普通自动运行前会重置，下载结束后再清空 |
+| `dy_data.txt` | `USER_DATA = [...]` | 旧版兼容缓存。普通 Web、CLI `auto` 和 `auto --download-only` 使用 SQLite 任务缓存，不依赖此文件。只有显式执行 `download --data` 时才读取它 |
 | 媒体目录 | 作者目录、文件名中的作品 ID | 归档事实以文件为基础。`photo_count` 和 `video_count` 统计直接位于作者目录里的媒体文件 |
 
 `downloaded_count` 在下载入库后按 `works` 行数更新，扫描导入时按图片与视频文件数计算。一条图集对应一条作品、多个资源，首页总作品数与博主列表资源数使用不同的口径。
