@@ -1,0 +1,44 @@
+{% extends 'ks_base.html' %}
+{% block title %}{{ author.name or author.id }} · 快手归档{% endblock %}
+{% block content %}
+<h1>{{ author.name or author.id }}</h1>
+<p class="muted">{{ author.id }}{% if identity.profile_id %} · 当前主页 {{ identity.profile_id }}{% endif %}
+  · 关联 ID {{ author.id }}{% for id in identity.aliases %}{% if id != author.id %} / {{ id }}{% endif %}{% endfor %}</p>
+<p>追更状态 {{ {'track':'继续追更','archive':'只保留归档'}.get(identity.tracking,'待决定') }}
+  · 归档基准 {{ identity.baseline or '未确认' }} · {{ author.photo_count }} 张图片 · {{ author.video_count }} 个视频</p>
+<p class="muted">{{ folder or '归档目录当前不可用' }}</p>
+{% if author.tags or author.author_type %}<p class="muted">旧版类型 {{ author.author_type or '未设置' }} · 旧版标签 {{ author.tags or '未设置' }}</p>{% endif %}
+<div class="row"><button data-action="/api/library/open/{{ author.id|urlencode }}">打开文件夹</button>
+<a href="/library?search={{ author.id|urlencode }}">返回博主列表</a></div>
+<section><h2>作品时间轴</h2>
+<div class="row"><a href="?order={{ 'old' if order == 'new' else 'new' }}">{{ '改为最早修改优先' if order == 'new' else '改为最近修改优先' }}</a></div>
+<div class="media-grid timeline" data-author="{{ author.id }}">
+{% for file in files %}<button type="button" data-name="{{ file.name }}" data-time="{{ file.modified }}" title="{{ file.name }}">
+  {% if file.video %}<video muted preload="metadata" src="{{ file.url }}"></video>{% else %}<img loading="lazy" src="{{ file.url }}" alt="{{ file.name }}">{% endif %}
+  <small>{{ file.name }}</small>
+</button>{% else %}<p>当前目录没有可预览的媒体文件。</p>{% endfor %}
+</div>
+<div class="row pages">
+  {% if page > 1 %}<a href="?order={{ order }}&amp;page={{ page-1 }}">上一页</a>{% endif %}
+  {% if page*60 < file_count %}<a href="?order={{ order }}&amp;page={{ page+1 }}">下一页</a>{% endif %}
+</div>
+</section>
+<div class="columns">
+<section><h2>分类与星级</h2>
+{% for name,stars in categories %}<p>{{ name }} · {{ stars }} 星</p>{% else %}<p>暂未设置</p>{% endfor %}</section>
+<section><h2>收藏夹与评价</h2>
+{% for name in collections %}<p>{{ name }}</p>{% else %}<p>尚未加入收藏夹</p>{% endfor %}
+{% for item in reviews %}<p>{{ item.name }} · {{ item.stars or '未评分' }} 星 · {{ item.note or '' }}</p>{% endfor %}</section>
+</div>
+<section><h2>已登记作品</h2>
+<table><thead><tr><th>作品 ID</th><th>媒体</th><th>归档时间</th><th>文件</th></tr></thead><tbody>
+{% for work in works %}<tr><td>{{ work.work_id }}</td><td>{{ work.work_type }}</td><td>{{ work.downloaded_at }}</td><td>{{ work.file_path or '' }}</td></tr>
+{% else %}<tr><td colspan="4">旧归档尚未补齐作品 ID 记录，作品可先从上方时间轴浏览。</td></tr>{% endfor %}
+</tbody></table></section>
+<dialog id="preview-dialog"><button type="button" data-close>关闭</button><div></div></dialog>
+<script>
+document.querySelectorAll(".timeline video").forEach(video=>video.addEventListener("loadedmetadata",()=>{
+ if(video.duration>0.1)video.currentTime=Math.min(.25,video.duration/2);
+},{once:true}));
+</script>
+{% endblock %}

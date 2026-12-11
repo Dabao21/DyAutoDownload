@@ -1,0 +1,22 @@
+{% extends 'ks_base.html' %}
+{% block title %}待确认 · 快手归档{% endblock %}
+{% block content %}
+<h1>待确认</h1>
+<section>
+<h2>作品量超阈值</h2>
+{% for row in rows %}
+<div class="row"><b>{{ row.name or row.input_id }}</b><span>{{ row.found }} 条</span>
+  <a href="{{ url_for('ks_task_detail',task_id=row.task_id) }}">查看任务 #{{ row.task_id }}</a>
+  <button class="primary" data-action="{{ url_for('ks_task_action',task_id=row.task_id) }}"
+          data-payload='{{ {"action":"approve","id":row.input_id}|tojson }}'>批准本轮下载</button></div>
+{% else %}<p>暂无任务待批准。</p>{% endfor %}
+</section>
+{% if old %}
+<section><h2>旧版待确认</h2>
+{% for row in old %}<form class="row" data-post="/api/pending/{{ row.id|urlencode }}/download">
+  <b>{{ row.name or row.id }}</b><span>旧统计 {{ row.works_count }} 条</span>
+  {% include 'ks_since.html' %}
+  <button>按指定起点批准下载</button>
+</form>{% endfor %}</section>
+{% endif %}
+{% endblock %}

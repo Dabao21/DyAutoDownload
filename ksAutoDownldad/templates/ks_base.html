@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{% block title %}快手归档{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='ks.css') }}">
+  <script defer src="{{ url_for('static', filename='ks.js') }}"></script>
+</head>
+<body>
+<nav>
+  <a class="brand" href="/">快手归档</a>
+  <a href="/authors">博主</a><a href="/recall">喜欢列表与召回</a>
+  <a href="/tasks">任务</a><a href="/pending">待确认</a>
+  <a href="/identity">ID 管理</a><a href="/settings">设置</a>
+</nav>
+<main>{% block content %}{% endblock %}</main>
+<div id="notice" role="status" hidden></div>
+</body>
+</html>

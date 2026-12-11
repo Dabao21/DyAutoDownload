@@ -1,0 +1,557 @@
+"""Routes for the managed archive, registered by ks_web."""
+
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from flask import Response, abort, jsonify, redirect, render_template, request, send_file, url_for
+
+import ks_manager as legacy
+import ks_tasks as tasks
+from ks_library import archive_paths, archive_root, db, excluded, folder_candidates, get, identities, merge_archives, parse_id, unavailable
+
+PAGE_SIZE = 50
+LIBRARY_ORDER = " ORDER BY a.favorite DESC,a.downloaded_count DESC,a.id"
+
+
+def tracking_filter(args):
+    clauses = []
+    parameters = []
+    search = args.get("search", "").strip()
+    if search:
+        term = f"%{search}%"
+        clauses.append("(a.name LIKE ? OR a.id LIKE ? OR EXISTS(SELECT 1 FROM ks_alias al WHERE al.author_id=a.id AND al.id LIKE ?))")
+        parameters += [term, term, term]
+    if args.get("tracking"):
+        clauses.append("COALESCE(i.tracking,'undecided')=?")
+        parameters.append(args["tracking"])
+    if args.get("favorite"):
+        clauses.append("a.favorite=1")
+    if args.get("category"):
+        clauses.append("EXISTS(SELECT 1 FROM ks_author_category c WHERE c.author_id=a.id AND c.name=? AND c.stars>=?)")
+        parameters += [args["category"], args.get("stars") or 1]
+    if args.get("collection"):
+        clauses.append("EXISTS(SELECT 1 FROM ks_author_collection c WHERE c.author_id=a.id AND c.name=?)")
+        parameters.append(args["collection"])
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), parameters
+
+
+def catalogue(conn):
+    return {key: [row[0] for row in conn.execute(f"SELECT name FROM ks_{table} ORDER BY name")]
+            for key, table in (("categories", "category"), ("collections", "collection"), ("dimensions", "dimension"))}
+
+
+def config_int(data, field, default, lower, upper):
+    try:
+        value = int(data.get(field, default))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} 必须是整数") from exc
+    if not lower <= value <= upper:
+        raise ValueError(f"{field} 必须介于 {lower} 和 {upper} 之间")
+    return value
+
+
+def since_param(data):
+    mode = data.get("mode", "auto")
+    if mode == "recent":
+        return (date.today() - timedelta(days=config_int(data, "days", 30, 1, 36500))).isoformat()
+    if mode == "date":
+        try:
+            value = date.fromisoformat(data.get("date", ""))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("请选择有效的起始日期") from exc
+        if value > date.today():
+            raise ValueError("起始日期不能晚于今天")
+        return value.isoformat()
+    if mode == "full":
+        return ""
+    if mode == "auto":
+        return None
+    raise ValueError("请选择有效的增量起点")
+
+
+def folder_for(author_id):
+    with db() as conn:
+        author = get(conn, "SELECT folder_path FROM authors WHERE id=?", (author_id,))
+    path = Path(author["folder_path"]) if author.get("folder_path") else None
+    if not path or not path.is_absolute() or not path.is_dir():
+        return None
+    return path.resolve()
+
+
+def online_archives(author_id):
+    with db() as conn:
+        paths = archive_paths(conn, author_id)
+    return {index: Path(path).resolve() for index, path in enumerate(paths)
+            if Path(path).is_absolute() and Path(path).is_dir()}
+
+
+def job_link(task_id):
+    return jsonify(ok=True, task_id=task_id, url=url_for("ks_task_detail", task_id=task_id), message=f"已启动任务 #{task_id}")
+
+
+def tracking_batch(data):
+    filters = data.get("filters", {})
+    if not isinstance(filters, dict) or any(not isinstance(value, str) for value in filters.values()):
+        raise ValueError("请选择有效的博主筛选条件")
+    if filters.get("tracking") not in (None, "", "track"):
+        raise ValueError("当前筛选没有继续追更的博主")
+    selected = data.get("selected", [])
+    if not isinstance(selected, list):
+        raise ValueError("请选择本轮追更的博主")
+    selected = {parse_id(value) for value in selected}
+    scope = data.get("scope")
+    if not selected:
+        if scope not in ("page", "filtered"):
+            raise ValueError("请勾选博主，或选择批量范围并填写本轮数量")
+        raw_limit = data.get("limit")
+        if type(raw_limit) is not int and not (isinstance(raw_limit, str) and re.fullmatch(r"[0-9]+", raw_limit)):
+            raise ValueError("请填写本轮追更人数上限（正整数）")
+        limit = config_int(data, "limit", 0, 1, 1000000)
+
+    # For a page batch, apply pagination exactly as the library does before applying tracking eligibility.
+    where, args = tracking_filter(filters if not selected and scope == "page" else {**filters, "tracking": "track"})
+    query = """SELECT a.id,i.profile_id,i.baseline,i.tracking
+               FROM authors a LEFT JOIN ks_identity i ON i.author_id=a.id""" + where + LIBRARY_ORDER
+    if not selected and scope == "page":
+        page = config_int(data, "page", 1, 1, 1000000)
+        query += " LIMIT ? OFFSET ?"
+        args.extend((PAGE_SIZE, (page - 1) * PAGE_SIZE))
+
+    with db() as conn:
+        rows = conn.execute(query, args).fetchall()
+        if selected:
+            entries = [{"id": row["id"]} for row in rows if row["id"] in selected]
+            if not entries:
+                raise ValueError("勾选范围内没有继续追更的博主")
+            return entries
+        now = datetime.now()
+        days = int(legacy.get_config("tracking_update_days", "7"))
+        due = []
+        for row in rows:
+            if row["tracking"] != "track":
+                continue
+            next_check = tasks.next_tracking_check(row["baseline"], days)
+            if (next_check and now < next_check) or unavailable(conn, row["id"], row["profile_id"]):
+                continue
+            due.append((next_check or datetime.min, row["id"]))
+    due.sort()
+    return [{"id": author_id} for _, author_id in due[:limit]]
+
+
+def register(app):
+    @app.errorhandler(ValueError)
+    def invalid(exc):
+        return jsonify(ok=False, error=str(exc)), 400
+
+    @app.get("/library")
+    def ks_authors():
+        page = max(1, request.args.get("page", default=1, type=int))
+        where, args = tracking_filter(request.args)
+        join = " FROM authors a LEFT JOIN ks_identity i ON i.author_id=a.id"
+        tracking_days = int(legacy.get_config("tracking_update_days", "7"))
+        with db() as conn:
+            count = conn.execute("SELECT COUNT(*)" + join + where, args).fetchone()[0]
+            rows = [dict(row) for row in conn.execute("""
+                SELECT a.*, i.profile_id,i.baseline, COALESCE(i.tracking,'undecided') tracking
+            """ + join + where + LIBRARY_ORDER + " LIMIT ? OFFSET ?", (*args, PAGE_SIZE, (page - 1) * PAGE_SIZE))]
+            for row in rows:
+                aid = row["id"]
+                row["next_tracking_check"] = tasks.next_tracking_check(row["baseline"], tracking_days)
+                row["excluded"] = excluded(conn, aid, aid)
+                row["aliases"] = [dict(r) for r in conn.execute("SELECT id,kind FROM ks_alias WHERE author_id=? ORDER BY kind,id", (aid,))]
+                row["categories"] = {r[0]: r[1] for r in conn.execute("SELECT name,stars FROM ks_author_category WHERE author_id=?", (aid,))}
+                row["collections"] = {r[0] for r in conn.execute("SELECT name FROM ks_author_collection WHERE author_id=?", (aid,))}
+                row["reviews"] = {r[0]: {"stars": r[1], "note": r[2]} for r in conn.execute(
+                    "SELECT name,stars,note FROM ks_author_rating WHERE author_id=?", (aid,))}
+        return render_template("ks_authors.html", rows=rows, total=count, page=page,
+                               maximum=max(1, (count + PAGE_SIZE - 1) // PAGE_SIZE),
+                               filters={k: v for k, v in request.args.items() if k != "page"}, **catalogue_data())
+
+    def catalogue_data():
+        with db() as conn:
+            return catalogue(conn)
+
+    @app.post("/api/library/catalogue")
+    def ks_catalogue():
+        data = request.get_json()
+        table = {"category": "category", "collection": "collection", "dimension": "dimension"}.get(data.get("kind"))
+        name = str(data.get("name", "")).strip()
+        if not table or not 1 <= len(name) <= 80:
+            raise ValueError("请输入有效名称")
+        with db() as conn:
+            conn.execute(f"INSERT OR IGNORE INTO ks_{table}(name) VALUES (?)", (name,))
+        return jsonify(ok=True)
+
+    @app.post("/api/library/authors/<author_id>")
+    def ks_author_settings(author_id):
+        data = request.get_json()
+        with db() as conn:
+            if not get(conn, "SELECT id FROM authors WHERE id=?", (author_id,)):
+                abort(404)
+            action = data.get("action")
+            if action == "tracking":
+                state = data.get("value")
+                if state not in {"track", "archive", "undecided"}:
+                    raise ValueError("追更状态无效")
+                conn.execute("INSERT INTO ks_identity(author_id,tracking) VALUES (?,?) "
+                             "ON CONFLICT(author_id) DO UPDATE SET tracking=excluded.tracking", (author_id, state))
+            elif action == "favorite":
+                conn.execute("UPDATE authors SET favorite=1-COALESCE(favorite,0) WHERE id=?", (author_id,))
+            elif action in {"category", "collection", "rating"}:
+                name = data.get("name")
+                table = {"category": "category", "collection": "collection", "rating": "dimension"}[action]
+                if not get(conn, f"SELECT name FROM ks_{table} WHERE name=?", (name,)):
+                    raise ValueError("请先配置该名称")
+                target = f"ks_author_{action}"
+                conn.execute(f"DELETE FROM {target} WHERE author_id=? AND name=?", (author_id, name))
+                if data.get("value"):
+                    if action == "collection":
+                        conn.execute(f"INSERT INTO {target} VALUES (?,?)", (author_id, name))
+                    elif action == "category":
+                        conn.execute(f"INSERT INTO {target} VALUES (?,?,?)",
+                                     (author_id, name, config_int(data, "value", 1, 1, 5)))
+                    else:
+                        conn.execute(f"INSERT INTO {target} VALUES (?,?,?,?)", (author_id, name,
+                                     config_int(data, "value", 1, 1, 5), str(data.get("note", "")).strip()[:3000]))
+            else:
+                raise ValueError("未知操作")
+        return jsonify(ok=True)
+
+    @app.get("/api/library/previews/<author_id>")
+    def ks_previews(author_id):
+        folders = online_archives(author_id)
+        if not folders:
+            return jsonify(items=[], message="归档目录未登记或当前离线")
+        groups = {}
+        for index, folder in folders.items():
+            for path in folder.iterdir():
+                suffix = path.suffix.lower()
+                if suffix not in legacy.MEDIA_EXTS or not path.is_file() or path.is_symlink():
+                    continue
+                key = re.sub(r"(?:_\d+|\(\d+\))$", "", path.stem) if suffix in legacy.PHOTO_EXTS else path.stem
+                groups.setdefault(key, []).append((index, path))
+        skip = set(request.args.getlist("skip"))
+        preferred = [paths for paths in groups.values() if any(p.name not in skip for _, p in paths)]
+        others = [paths for paths in groups.values() if all(p.name in skip for _, p in paths)] if len(preferred) < 9 else []
+        random.shuffle(preferred)
+        random.shuffle(others)
+        paths = [random.choice([item for item in group if item[1].name not in skip] or group)
+                 for group in (preferred + others)[:9]]
+        if len(paths) < 9:
+            chosen = set(paths)
+            pool = [path for group in groups.values() for path in group if path not in chosen]
+            random.shuffle(pool)
+            paths.extend(pool[:9-len(paths)])
+        return jsonify(items=[{"name": p.name, "url": url_for("ks_media", author_id=author_id, filename=p.name,
+                              archive=index),
+                               "video": p.suffix.lower() in legacy.VIDEO_EXTS} for index, p in paths])
+
+    @app.get("/library/media/<author_id>/<filename>")
+    def ks_media(author_id, filename):
+        folders = online_archives(author_id)
+        index = request.args.get("archive", default=0, type=int)
+        if index not in folders or filename in (".", "..") or Path(filename).name != filename:
+            abort(404)
+        path = folders[index] / filename
+        if path.suffix.lower() not in legacy.MEDIA_EXTS or path.is_symlink() or not path.is_file():
+            abort(404)
+        return send_file(path, conditional=True)
+
+    @app.post("/api/library/open/<author_id>")
+    def ks_open_folder(author_id):
+        folder = folder_for(author_id)
+        if not folder:
+            raise ValueError("归档目录未登记或当前离线")
+        if os.name == "nt":
+            os.startfile(str(folder))
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
+        return jsonify(ok=True)
+
+    @app.get("/creator/<author_id>")
+    def ks_creator(author_id):
+        with db() as conn:
+            aid, _, identity, author = identities(conn, author_id)
+            if not author:
+                abort(404)
+            if aid != author_id:
+                return redirect(url_for("ks_creator", author_id=aid))
+            categories = conn.execute("SELECT name,stars FROM ks_author_category WHERE author_id=? ORDER BY name", (author_id,)).fetchall()
+            collections = [r[0] for r in conn.execute("SELECT name FROM ks_author_collection WHERE author_id=? ORDER BY name", (author_id,))]
+            reviews = conn.execute("SELECT name,stars,note FROM ks_author_rating WHERE author_id=? ORDER BY name", (author_id,)).fetchall()
+            works = [dict(r) for r in conn.execute("SELECT * FROM works WHERE author_id=? ORDER BY downloaded_at DESC,work_id DESC", (author_id,))]
+        folder = folder_for(author_id)
+        files = []
+        for index, archive in online_archives(author_id).items():
+            for path in archive.iterdir():
+                if path.suffix.lower() in legacy.MEDIA_EXTS and path.is_file() and not path.is_symlink():
+                    files.append({"name":path.name,"stem":path.stem,"url":url_for("ks_media",author_id=author_id,filename=path.name,archive=index),
+                                  "video":path.suffix.lower() in legacy.VIDEO_EXTS,
+                                  "modified":path.stat().st_mtime})
+        order = "old" if request.args.get("order") == "old" else "new"
+        files.sort(key=lambda f: f["modified"], reverse=order == "new")
+        page = max(1, request.args.get("page", default=1, type=int))
+        file_count = len(files)
+        files = files[(page-1)*60:page*60]
+        with db() as conn:
+            identity["aliases"] = [r[0] for r in conn.execute(
+                "SELECT id FROM ks_alias WHERE author_id=? ORDER BY kind,id", (author_id,))]
+        return render_template("ks_creator.html", author=author, identity=identity, folder=folder,
+                               files=files, works=works, categories=categories, collections=collections, reviews=reviews,
+                               page=page, file_count=file_count, order=order)
+
+    @app.get("/recall")
+    def ks_recall():
+        return render_template("ks_recall.html", root=str(archive_root()),
+                               profile=legacy.get_config("my_profile_id", "3xs57fq36w77qny"))
+
+    @app.post("/api/library/folders")
+    def ks_folders():
+        try:
+            entries = folder_candidates(request.get_json().get("root", ""))
+        except OSError as exc:
+            raise ValueError(str(exc)) from exc
+        with db() as conn:
+            counts = {}
+            for row in entries:
+                anchor, _, identity, author = identities(conn, row["id"])
+                counts[anchor] = counts.get(anchor, 0) + 1
+                row.update(anchor=anchor, existing=author.get("folder_path"), baseline=identity.get("baseline"),
+                           last_checked=author.get("last_checked"))
+            for row in entries:
+                row["conflict"] = counts[row["anchor"]] > 1 or bool(row["existing"] and
+                                                                    row["existing"] != row["folder"])
+        return jsonify(ok=True, entries=entries)
+
+    @app.post("/api/library/jobs")
+    def ks_start():
+        data = request.get_json() or {}
+        kind = data.get("kind", "recall")
+        if kind not in {"recall", "tracking", "likes", "verify"}:
+            raise ValueError("未知任务类型")
+        params = {"port": config_int(data, "port", 9222, 0, 65535),
+                  "workers": config_int(data, "workers", 4, 1, 16), "since": since_param(data),
+                  "preview": bool(data.get("preview")), "entries": []}
+        if kind == "likes":
+            my_id = parse_id(data.get("my_id", ""))
+            start = config_int(data, "start", 1, 1, 1000000)
+            end = config_int(data, "end", 10, start, 1000000)
+            legacy.set_config("my_profile_id", my_id)
+            params.update(my_id=my_id,start=start,end=end,first_n=bool(data.get("first_n")),
+                          download=bool(data.get("download")),favorite=bool(data.get("favorite")))
+        elif kind == "tracking":
+            params["entries"] = tracking_batch(data)
+            params["tracking_scope"] = "selected" if data.get("selected") else data["scope"]
+            if not params["entries"]:
+                return jsonify(ok=True, message="所选范围内没有到期博主")
+        else:
+            entries = data.get("entries") or [{"id": v} for v in re.split(r"[\s,，]+", data.get("ids", "").strip()) if v]
+            for entry in entries:
+                item = {"id": parse_id(entry["id"])}
+                if entry.get("folder"):
+                    path = Path(entry["folder"]).expanduser().resolve()
+                    if not path.is_dir():
+                        raise ValueError(f"目录不可用：{path}")
+                    item.update(folder=str(path), use_folder=bool(entry.get("use_folder")))
+                if kind == "verify":
+                    item["force"] = True
+                    if entry.get("chosen"):
+                        item["chosen"] = parse_id(entry["chosen"])
+                    if entry.get("anchor"):
+                        item["anchor"] = parse_id(entry["anchor"])
+                params["entries"].append(item)
+            folders = {}
+            with db() as conn:
+                for entry in params["entries"]:
+                    if entry.get("folder"):
+                        aid = identities(conn, entry["id"])[0]
+                        if aid in folders and folders[aid] != entry["folder"]:
+                            raise ValueError(f"{aid} 有多个候选目录，请选一个")
+                        folders[aid] = entry["folder"]
+        if kind != "likes" and not params["entries"]:
+            raise ValueError("没有可处理的博主")
+        return job_link(tasks.launch(kind, params))
+
+    @app.get("/tasks")
+    def ks_task_list():
+        with db() as conn:
+            rows = conn.execute("SELECT * FROM ks_task ORDER BY id DESC LIMIT 200").fetchall()
+        return render_template("ks_tasks.html", rows=rows, states=tasks.DETAILS)
+
+    @app.get("/tasks/<int:task_id>")
+    def ks_task_detail(task_id):
+        with db() as conn:
+            job = get(conn, "SELECT * FROM ks_task WHERE id=?", (task_id,))
+            if not job:
+                abort(404)
+            rows = [dict(r) for r in conn.execute("SELECT * FROM ks_task_author WHERE task_id=? ORDER BY COALESCE(position,rowid)", (task_id,))]
+            for row in rows:
+                row["works"] = [dict(w) for w in conn.execute("""
+                    SELECT w.*, (SELECT group_concat(slot || ' · ' || COALESCE(error,'待下载'), ' / ')
+                    FROM ks_media m WHERE m.work_id=w.work_id AND m.state='pending') media_errors
+                    FROM ks_task_work w WHERE task_id=? AND input_id=? ORDER BY state='pending' DESC, work_id
+                """, (task_id, row["input_id"]))]
+                row["pending"] = sum(w["state"] == "pending" for w in row["works"])
+                row["candidates"] = json.loads(row["candidates"] or "[]")
+                for candidate in row["candidates"]:
+                    if candidate.get("owner"):
+                        candidate["archives"] = []
+                        for aid in (candidate["anchor"], candidate["owner"]):
+                            author = get(conn, "SELECT * FROM authors WHERE id=?", (aid,))
+                            if author:
+                                author["paths"] = archive_paths(conn, aid)
+                                author["work_count"] = conn.execute(
+                                    "SELECT COUNT(*) FROM works WHERE author_id=?", (aid,)).fetchone()[0]
+                                candidate["archives"].append(author)
+        can_restart = job["kind"] != "tracking" or bool(json.loads(job["params"]).get("tracking_scope"))
+        return render_template("ks_task.html", job=job, rows=rows, states=tasks.DETAILS, can_restart=can_restart)
+
+    @app.get("/api/library/status")
+    def ks_status():
+        return jsonify(tasks.status())
+
+    @app.post("/api/library/tasks/<int:task_id>/stop")
+    def ks_stop(task_id):
+        if tasks.status()["task_id"] == task_id and tasks.status()["running"]:
+            legacy.request_task_stop()
+        return jsonify(ok=True)
+
+    @app.post("/api/library/tasks/<int:task_id>/action")
+    def ks_task_action(task_id):
+        data = request.get_json() or {}
+        action = data.get("action")
+        if action in {"pause", "resume"}:
+            if tasks.status()["task_id"] != task_id or not tasks.status()["running"]:
+                raise ValueError("该任务当前不在运行")
+            tasks.request_pause(action == "pause")
+            return jsonify(ok=True, message="已请求暂停" if action == "pause" else "任务已继续")
+        if tasks.LOCK.locked():
+            raise ValueError("请等当前任务结束")
+        with db() as conn:
+            task = get(conn, "SELECT * FROM ks_task WHERE id=?", (task_id,))
+            row = get(conn, "SELECT * FROM ks_task_author WHERE task_id=? AND input_id=?", (task_id, data.get("id")))
+        if not task:
+            abort(404)
+        params = json.loads(task["params"])
+        if action == "restart":
+            if task["kind"] == "tracking" and not params.get("tracking_scope"):
+                raise ValueError("请从博主列表重新选择追更范围和数量")
+            return job_link(tasks.launch(task["kind"], params))
+        if not row:
+            abort(404)
+        aid = row["author_id"] or row["input_id"]
+        if action == "manual":
+            note = str(data.get("note", "")).strip()
+            if not note:
+                raise ValueError("请输入人工确认原因")
+            tasks.finalize(task_id, row["input_id"], data.get("work"), note[:1000])
+            return jsonify(ok=True)
+        if action == "ignore":
+            if row["state"] != "approval":
+                raise ValueError("只有待批准的博主可以忽略")
+            with db() as conn:
+                conn.execute("UPDATE ks_task_author SET state='ignored',message='已忽略' WHERE task_id=? AND input_id=?",
+                             (task_id, row["input_id"]))
+                conn.execute("""UPDATE authors SET need_confirm=EXISTS
+                             (SELECT 1 FROM ks_task_author WHERE author_id=? AND state='approval')
+                             WHERE id=?""", (aid, aid))
+                tasks.reconcile(conn, {task_id})
+            return jsonify(ok=True)
+        entry = next((dict(e) for e in params.get("entries", []) if e["id"] == row["input_id"]),
+                     {"id": row["input_id"], "anchor": aid})
+        params.update(preview=False, entries=[entry])
+        if action == "approve" and row["state"] == "approval":
+            entry.update(approved=True, approval_task=task_id, source_id=row["input_id"])
+            params["since"] = row["since"]
+        elif action == "retry":
+            entry.pop("work", None)
+            entry.update(retry=task_id, source_id=row["input_id"])
+            if data.get("work"):
+                if data["work"] not in tasks.pending_for(task_id, row["input_id"]):
+                    raise ValueError("该作品已处理")
+                entry["work"] = data["work"]
+        elif action == "verify":
+            entry["force"] = True
+            return job_link(tasks.launch("verify", params))
+        elif action == "choose":
+            if row["state"] != "ambiguous" or not any(
+                    item["id"] == data.get("chosen") and not item.get("owner")
+                    for item in json.loads(row["candidates"] or "[]")):
+                raise ValueError("请选择当前任务显示的候选主页")
+            entry.update(chosen=parse_id(data.get("chosen", "")), force=True)
+            if task["kind"] == "verify":
+                return job_link(tasks.launch("verify", params))
+        elif action == "merge" and row["state"] == "ambiguous":
+            pair = json.loads(row["candidates"] or "[]")
+            chosen = next((item for item in pair if item.get("owner") and item["id"] == data.get("chosen")), None)
+            primary = data.get("primary")
+            if not chosen or primary not in (chosen["anchor"], chosen["owner"]):
+                raise ValueError("请选择要保留设置的本地档案")
+            secondary = chosen["owner"] if primary == chosen["anchor"] else chosen["anchor"]
+            merge_archives(primary, secondary, data.get("folder", ""), chosen["id"])
+            with db() as conn:
+                conn.execute("""UPDATE ks_task_author SET author_id=?,state='registered',message=?,candidates=NULL
+                                WHERE task_id=? AND input_id=?""",
+                             (primary, "已关联两个本地档案", task_id, row["input_id"]))
+                tasks.reconcile(conn, {task_id})
+            return jsonify(ok=True, message="已关联。可从博主管理或召回继续检查。")
+        elif action == "download" and row["state"] == "preview":
+            params["since"] = row["since"]
+        elif action == "baseline":
+            params["since"] = since_param(data)
+            if params["since"] is None:
+                raise ValueError("请选择起点")
+        else:
+            raise ValueError("当前状态无法执行该操作")
+        return job_link(tasks.launch("recall", params))
+
+    @app.get("/identity")
+    def ks_identity():
+        with db() as conn:
+            dead = conn.execute("""SELECT u.*,a.name,a.folder_path,i.profile_id FROM ks_unavailable u
+                        LEFT JOIN authors a ON a.id=u.author_id LEFT JOIN ks_identity i ON i.author_id=u.author_id
+                        ORDER BY u.checked_at DESC""").fetchall()
+            blocked = conn.execute("SELECT id FROM ks_excluded ORDER BY id").fetchall()
+        return render_template("ks_identity.html", dead=dead, blocked=blocked)
+
+    @app.post("/api/library/exclusions")
+    def ks_exclusions():
+        data = request.get_json()
+        value = parse_id(data.get("id", ""))
+        with db() as conn:
+            anchor, _, _, _ = identities(conn, value)
+            if data.get("remove"):
+                conn.execute("""DELETE FROM ks_excluded WHERE id=? OR id IN
+                                (SELECT id FROM ks_alias WHERE author_id=? AND kind<>'historical')""", (value, anchor))
+            else:
+                conn.execute("INSERT OR IGNORE INTO ks_excluded VALUES (?)", (value,))
+        return jsonify(ok=True)
+
+    @app.get("/library/settings")
+    def ks_settings():
+        return render_template("ks_settings.html", root=str(archive_root()),
+                               settings={key: legacy.get_config(key) for key in
+                                         ("works_confirm_threshold", "liked_update_days", "tracking_update_days")},
+                               **catalogue_data())
+
+    @app.post("/api/library/settings")
+    def ks_save():
+        data = request.get_json()
+        root = str(data.get("download_root", "")).strip()
+        if not root or not Path(root).expanduser().is_absolute():
+            raise ValueError("下载目录需要是本机绝对路径")
+        threshold = config_int(data, "works_confirm_threshold", 400, 1, 1000000)
+        days = config_int(data, "liked_update_days", 7, 1, 365)
+        tracking_days = config_int(data, "tracking_update_days",
+                                   legacy.get_config("tracking_update_days", "7"), 1, 365)
+        legacy.set_config("download_root", root)
+        legacy.set_config("works_confirm_threshold", threshold)
+        legacy.set_config("liked_update_days", days)
+        legacy.set_config("tracking_update_days", tracking_days)
+        return jsonify(ok=True)

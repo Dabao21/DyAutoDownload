@@ -1,0 +1,98 @@
+{% extends 'ks_base.html' %}
+{% block title %}任务 #{{ job.id }} · 快手归档{% endblock %}
+{% block content %}
+<h1>任务 #{{ job.id }} <small>{{ states.get(job.state,job.state) }}</small></h1>
+{% set endpoint = url_for('ks_task_action',task_id=job.id) %}
+{% if job.error %}<p class="warning">{{ job.error }}</p>{% endif %}
+{% if job.state == 'running' %}
+<div class="toolbar">
+<button data-action="{{ url_for('ks_task_action',task_id=job.id) }}" data-payload='{"action":"pause"}'>暂停</button>
+<button data-action="{{ url_for('ks_task_action',task_id=job.id) }}" data-payload='{"action":"resume"}'>继续</button>
+<button data-action="{{ url_for('ks_stop',task_id=job.id) }}">停止</button></div>
+<pre id="task-log" data-task="{{ job.id }}">正在等待进度…</pre>
+{% elif job.state in ('interrupted','stopped','failed') %}
+{% if can_restart %}
+<button data-action="{{ endpoint }}" data-payload='{"action":"restart"}'>重新运行任务</button>
+{% else %}
+<a href="{{ url_for('ks_authors',tracking='track') }}">重新设置追更批次</a>
+{% endif %}
+{% endif %}
+{% for row in rows %}
+<section class="task-row">
+  <header><h2>{{ row.name or row.input_id }} <small>{{ row.input_id }}</small></h2><span>{{ states.get(row.state, row.state) }}</span></header>
+  <p>{{ row.message or '' }}{% if row.position %} · 点赞位次 {{ row.position }}{% endif %}</p>
+  {% if row.folder %}<p class="muted">{{ row.folder }}</p>{% endif %}
+  {% if row.found or row.target or row.pending %}
+  <p>范围内 {{ row.found }} 条 · 当轮完成 {{ row.completed }}/{{ row.target }} 条 · 当前待续传 {{ row.pending }} 条</p>
+  {% endif %}
+  {% if job.state != 'running' %}
+  <div class="row">
+    {% if row.state in ('ambiguous','failed','skipped','unavailable') %}
+      <button data-action="{{ endpoint }}" data-payload='{{ {"action":"verify","id":row.input_id}|tojson }}'>重新核对主页</button>
+    {% endif %}
+    {% if row.state == 'approval' %}
+      <button class="primary" data-action="{{ endpoint }}" data-payload='{{ {"action":"approve","id":row.input_id}|tojson }}'>批准本轮下载</button>
+      <button data-action="{{ endpoint }}" data-payload='{{ {"action":"ignore","id":row.input_id}|tojson }}' data-reload>忽略</button>
+    {% endif %}
+    {% if row.pending %}<button data-action="{{ endpoint }}" data-payload='{{ {"action":"retry","id":row.input_id}|tojson }}'>重新取地址并续传</button>{% endif %}
+    {% if row.state in ('preview','baseline','failed','interrupted','waiting') %}
+      <form class="row" data-post="{{ endpoint }}">
+        <input type="hidden" name="action" value="baseline"><input type="hidden" name="id" value="{{ row.input_id }}">
+        {% include 'ks_since.html' %}
+        <button>按所选起点下载</button>
+      </form>
+      {% if row.state == 'preview' and row.since is not none %}
+      <button data-action="{{ endpoint }}" data-payload='{{ {"action":"download","id":row.input_id}|tojson }}'>按预览起点下载</button>
+      {% endif %}
+    {% endif %}
+  </div>
+  {% for c in row.candidates %}
+  <div class="row"><a href="https://live.kuaishou.com/profile/{{ c.id|urlencode }}" target="_blank" rel="noreferrer">{{ c.id }}</a>
+    <span>{{ c.label }}</span>
+    {% if not c.owner %}
+    <button data-action="{{ endpoint }}" data-payload='{{ {"action":"choose","id":row.input_id,"chosen":c.id}|tojson }}'>确认同一博主</button>
+    {% endif %}
+  </div>
+  {% if c.archives|length == 2 %}
+  <form class="row" data-post="{{ endpoint }}" data-reload>
+    <input type="hidden" name="action" value="merge"><input type="hidden" name="id" value="{{ row.input_id }}">
+    <input type="hidden" name="chosen" value="{{ c.id }}">
+    <label>设置冲突时保留
+      <select name="primary" required>
+        <option value="">选择本地档案</option>
+        {% for a in c.archives %}<option value="{{ a.id }}">{{ a.name or a.id }} · {{ a.id }} · {{ a.work_count }} 条已登记作品</option>{% endfor %}
+      </select>
+    </label>
+    <label>后续写入目录
+      <select name="folder" {{ 'required' if c.archives|selectattr('paths')|list else '' }}>
+        <option value="">选择已登记目录</option>
+        {% for a in c.archives %}{% for path in a.paths %}<option value="{{ path }}">{{ path }}</option>{% endfor %}{% endfor %}
+      </select>
+    </label>
+    <button>确认同一博主并关联档案</button>
+    {% for a in c.archives %}<a href="{{ url_for('ks_creator',author_id=a.id) }}">查看 {{ a.id }} 的作品和设置</a>{% endfor %}
+  </form>
+  {% endif %}
+  {% endfor %}
+  {% endif %}
+  {% if row.works %}
+  <details {{ 'open' if row.pending }}><summary>作品记录（{{ row.works|length }}）</summary>
+    {% for work in row.works %}
+      <div class="work"><b>{{ work.work_id }}</b> {{ work.published or '' }}
+        {{ {'pending':'待续传','manual':'人工确认','complete':'已下载','review':'待批准','conflict':'作品归属冲突'}.get(work.state,work.state) }}
+        <span>{{ work.note or '' }} {{ work.media_errors or '' }}</span>
+        {% if work.state == 'pending' and job.state != 'running' %}
+        <button data-action="{{ endpoint }}" data-payload='{{ {"action":"retry","id":row.input_id,"work":work.work_id}|tojson }}'>只续传这条</button>
+        <form class="row" data-post="{{ endpoint }}" data-reload>
+          <input type="hidden" name="action" value="manual"><input type="hidden" name="id" value="{{ row.input_id }}">
+          <input type="hidden" name="work" value="{{ work.work_id }}"><input name="note" placeholder="人工确认原因" required>
+          <button>确认下载完成</button>
+        </form>
+        {% endif %}
+      </div>
+    {% endfor %}
+  </details>
+  {% endif %}
+</section>
+{% else %}<p>尚未处理博主。</p>{% endfor %}
+{% endblock %}

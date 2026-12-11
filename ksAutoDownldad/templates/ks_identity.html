@@ -1,0 +1,30 @@
+{% extends 'ks_base.html' %}
+{% block title %}ID 管理 · 快手归档{% endblock %}
+{% block content %}
+<h1>ID 管理</h1>
+<section>
+<h2>喜欢列表排除</h2>
+<form class="row" data-post="/api/library/exclusions" data-reload>
+  <input name="id" placeholder="博主 ID 或直播站主页链接" required><button>添加排除</button>
+</form>
+{% for row in blocked %}
+<div class="row"><span>{{ row.id }}</span>
+  <button data-action="/api/library/exclusions" data-payload='{{ {"id":row.id,"remove":true}|tojson }}' data-reload>撤销</button></div>
+{% else %}<p>暂无排除记录。</p>{% endfor %}
+</section>
+<section>
+<h2>主页不可用 ID</h2>
+{% for row in dead %}
+<div class="work">
+  <b>{{ row.id }}</b> {{ row.name or '' }} <span class="muted">{{ row.checked_at }}</span>
+  <p>{{ row.reason }}{% if row.profile_id and row.profile_id != row.id %} · 已登记主页 {{ row.profile_id }}{% endif %}</p>
+  <div class="row">
+  <button data-action="/api/library/jobs" data-payload='{{ {"kind":"verify","entries":[{"id":row.id}]}|tojson }}'>重新核对</button>
+  <form class="row" data-link-id="{{ row.id }}" data-anchor="{{ row.author_id or row.id }}">
+    <input name="chosen" placeholder="已确认属于同一博主的新 ID 或链接" required><button>关联新 ID</button>
+  </form>
+  </div>
+</div>
+{% else %}<p>暂无不可用 ID。</p>{% endfor %}
+</section>
+{% endblock %}

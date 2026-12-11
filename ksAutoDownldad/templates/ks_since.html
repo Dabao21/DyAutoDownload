@@ -1,0 +1,10 @@
+<label>增量起点
+  <select name="mode">
+    <option value="auto">使用已确认基准</option>
+    <option value="recent">检查最近一段</option>
+    <option value="date">从指定日期补起</option>
+    <option value="full">全量检查</option>
+  </select>
+</label>
+<label data-mode="recent" hidden>最近天数 <input type="number" name="days" value="30" min="1"></label>
+<label data-mode="date" hidden>起始日期 <input type="date" name="date"></label>

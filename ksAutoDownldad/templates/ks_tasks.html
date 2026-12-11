@@ -1,0 +1,13 @@
+{% extends 'ks_base.html' %}
+{% block title %}任务记录 · 快手归档{% endblock %}
+{% block content %}
+<h1>任务记录</h1>
+<section><table>
+  <thead><tr><th>任务</th><th>类型</th><th>状态</th><th>开始</th><th>结束</th></tr></thead>
+  <tbody>{% for row in rows %}
+  <tr><td><a href="{{ url_for('ks_task_detail',task_id=row.id) }}">#{{ row.id }}</a></td>
+    <td>{{ {'recall':'召回 / 下载','likes':'喜欢列表','tracking':'追更','verify':'身份核对'}.get(row.kind,row.kind) }}</td>
+    <td>{{ states.get(row.state,row.state) }}</td><td>{{ row.started_at }}</td><td>{{ row.ended_at or '—' }}</td></tr>
+  {% else %}<tr><td colspan="5">还没有任务。</td></tr>{% endfor %}</tbody>
+</table></section>
+{% endblock %}

@@ -1,0 +1,26 @@
+{% extends 'ks_base.html' %}
+{% block title %}设置 · 快手归档{% endblock %}
+{% block content %}
+<h1>设置</h1>
+<div class="columns"><section>
+<h2>下载</h2>
+<form data-post="/api/library/settings">
+  <label>新博主保存目录 <input name="download_root" value="{{ root }}" required></label>
+  <label>作品量待确认阈值 <input type="number" name="works_confirm_threshold" value="{{ settings.works_confirm_threshold }}" min="1"></label>
+  <label>前 N 位跳过最近已检查的天数 <input type="number" name="liked_update_days" value="{{ settings.liked_update_days }}" min="1" max="365"></label>
+  <label>追更检查间隔（天） <input type="number" name="tracking_update_days" value="{{ settings.tracking_update_days }}" min="1" max="365" required></label>
+  <button class="primary">保存</button>
+</form>
+<p><a href="/legacy/settings">翻页延迟与旧标签设置</a></p>
+</section><section>
+<h2>博主整理</h2>
+{% for kind,label,items in [('category','分类',categories),('collection','收藏夹',collections),('dimension','评价维度',dimensions)] %}
+  <h3>{{ label }}</h3>
+  <p>{{ items|join(' · ') or '暂无' }}</p>
+  <form class="row" data-post="/api/library/catalogue" data-reload>
+    <input type="hidden" name="kind" value="{{ kind }}">
+    <input name="name" maxlength="80" placeholder="新{{ label }}名称" required><button>添加</button>
+  </form>
+{% endfor %}
+</section></div>
+{% endblock %}

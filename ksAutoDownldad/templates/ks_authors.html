@@ -1,0 +1,109 @@
+{% extends 'ks_base.html' %}
+{% block title %}博主资料库 · 快手归档{% endblock %}
+{% block content %}
+<h1>博主资料库</h1>
+<form id="author-filters" class="toolbar">
+  <input name="search" value="{{ filters.get('search','') }}" placeholder="昵称或 ID" aria-label="搜索">
+  <select name="tracking" aria-label="追更状态">
+    <option value="">全部追更状态</option>
+    {% for value,label in [('undecided','待决定'),('track','继续追更'),('archive','只保留归档')] %}
+    <option value="{{ value }}" {{ 'selected' if filters.get('tracking') == value }}>{{ label }}</option>
+    {% endfor %}
+  </select>
+  <select name="category" aria-label="分类"><option value="">全部分类</option>{% for n in categories %}
+    <option {{ 'selected' if filters.get('category') == n }}>{{ n }}</option>{% endfor %}</select>
+  <select name="stars" aria-label="最低分类星级">{% for n in range(1,6) %}
+    <option value="{{ n }}" {{ 'selected' if filters.get('stars','1')|int == n }}>≥ {{ n }} 星</option>{% endfor %}</select>
+  <select name="collection" aria-label="收藏夹"><option value="">全部收藏夹</option>{% for n in collections %}
+    <option {{ 'selected' if filters.get('collection') == n }}>{{ n }}</option>{% endfor %}</select>
+  <label><input type="checkbox" name="favorite" value="1" {{ 'checked' if filters.get('favorite') }}> 特别喜欢</label>
+  <button>筛选</button>
+</form>
+<div class="toolbar sticky">
+  <span>{{ total }} 位 · 第 {{ page }}/{{ maximum }} 页</span>
+  <label><input type="checkbox" id="track-preview"> 先预览</label>
+  <button id="tracking-run" class="primary" data-page="{{ page }}">设置追更批次</button>
+</div>
+<dialog id="tracking-dialog" aria-labelledby="tracking-title">
+  <h2 id="tracking-title">设置追更批次</h2>
+  <form id="tracking-batch">
+    <label>本轮范围
+      <select name="scope">
+        <option value="page">仅当前页</option>
+        <option value="filtered">当前筛选范围（含其他页）</option>
+      </select>
+    </label>
+    <label>本轮最多检查几位博主
+      <input name="limit" type="number" min="1" max="1000000" step="1" placeholder="例如 10" required>
+    </label>
+    <p class="warning" id="tracking-feedback" role="status" hidden></p>
+    <div class="row">
+      <button type="button" id="tracking-cancel">取消</button>
+      <button class="primary">开始本轮追更</button>
+    </div>
+  </form>
+</dialog>
+<div class="authors">
+{% for a in rows %}
+<article>
+  <header>
+    <div><a class="author-name" href="/creator/{{ a.id|urlencode }}">{{ a.name or a.id }}</a>
+      <div class="muted">{{ a.id }}{% if a.profile_id and a.profile_id != a.id %} → {{ a.profile_id }}{% endif %}</div></div>
+    {% if a.tracking == 'track' %}<label><input type="checkbox" class="track-select" value="{{ a.id }}"> 本轮追更</label>{% endif %}
+  </header>
+  {% if a.tracking == 'track' %}
+  <p class="muted">{% if a.next_tracking_check %}
+    上次完整检查 {{ a.baseline|replace('T',' ') }} · 下次可检查 {{ a.next_tracking_check.strftime('%Y-%m-%d %H:%M:%S') }}
+    {% else %}尚无完整检查记录 · 本轮可检查{% endif %}
+  </p>
+  {% endif %}
+  <div class="media-grid" data-author="{{ a.id }}"><span class="muted">正在准备预览</span></div>
+  <div class="row actions">
+    <button data-refresh>换一组</button>
+    <button data-action="/api/library/open/{{ a.id|urlencode }}">打开文件夹</button>
+    <button data-action="/api/library/authors/{{ a.id|urlencode }}" data-payload='{{ {"action":"favorite"}|tojson }}' data-reload>
+      {{ '取消特别喜欢' if a.favorite else '特别喜欢' }}</button>
+    <button data-action="/api/library/exclusions" data-payload='{{ {"id":a.id,"remove":a.excluded}|tojson }}' data-reload>
+      {{ '恢复喜欢列表提取' if a.excluded else '不再从喜欢列表提取' }}</button>
+  </div>
+  <form class="row" data-post="/api/library/authors/{{ a.id|urlencode }}" data-reload>
+    <input type="hidden" name="action" value="tracking">
+    <select name="value" aria-label="追更状态">
+      {% for value,label in [('undecided','待决定'),('track','继续追更'),('archive','只保留归档')] %}
+      <option value="{{ value }}" {{ 'selected' if a.tracking == value }}>{{ label }}</option>
+      {% endfor %}
+    </select><button>保存追更状态</button>
+  </form>
+  <details>
+    <summary>分类、评价与收藏</summary>
+    {% for kind, names, records in [('category',categories,a.categories),('collection',collections,a.collections),('rating',dimensions,a.reviews)] %}
+    {% for name in names %}
+    <form class="row" data-post="/api/library/authors/{{ a.id|urlencode }}" data-reload>
+      <input type="hidden" name="action" value="{{ kind }}"><input type="hidden" name="name" value="{{ name }}">
+      <label>{{ name }}
+        <select name="value">
+        <option value="">未设置</option>
+        {% if kind == 'collection' %}<option value="1" {{ 'selected' if name in records }}>已收藏</option>
+        {% else %}
+          {% set selected = records.get(name,0) if kind == 'category' else records.get(name,{}).get('stars',0) %}
+          {% for n in range(1,6) %}<option value="{{ n }}" {{ 'selected' if selected == n }}>{{ n }} 星</option>{% endfor %}
+        {% endif %}
+        </select>
+      </label>
+      {% if kind == 'rating' %}<input name="note" placeholder="评价" value="{{ records.get(name,{}).get('note') or '' }}">{% endif %}
+      <button>保存</button>
+    </form>
+    {% endfor %}
+    {% endfor %}
+    {% if not (categories or collections or dimensions) %}<a href="/settings">配置分类、收藏夹和评价维度</a>{% endif %}
+    {% if a.aliases %}<p class="muted">关联 ID {% for alias in a.aliases %}{{ alias.id }}{% if alias.kind == 'historical' %}（历史）{% endif %} {% endfor %}</p>{% endif %}
+  </details>
+</article>
+{% else %}<p>没有匹配的博主。</p>{% endfor %}
+</div>
+<div class="row pages">
+{% if page > 1 %}<a href="{{ url_for('ks_authors',page=page-1,**filters) }}">上一页</a>{% endif %}
+{% if page < maximum %}<a href="{{ url_for('ks_authors',page=page+1,**filters) }}">下一页</a>{% endif %}
+</div>
+<dialog id="preview-dialog"><button type="button" data-close aria-label="关闭">关闭</button><div></div></dialog>
+{% endblock %}

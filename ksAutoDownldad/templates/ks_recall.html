@@ -1,0 +1,37 @@
+{% extends 'ks_base.html' %}
+{% block title %}提取与召回 · 快手归档{% endblock %}
+{% block content %}
+<h1>提取与召回</h1>
+<div class="columns">
+<section>
+  <h2>喜欢列表</h2>
+  <form data-post="/api/library/jobs">
+    <input type="hidden" name="kind" value="likes">
+    <label>我的直播站主页 ID <input name="my_id" value="{{ profile }}" required></label>
+    <label><input name="first_n" type="checkbox"> 前 N 位符合条件的博主</label>
+    <div class="row">
+      <label>范围起点 <input type="number" name="start" value="1" min="1"></label>
+      <label>范围终点 / N <input type="number" name="end" value="5" min="1"></label>
+    </div>
+    <label><input name="download" type="checkbox"> 下载这批博主的作品</label>
+    <label><input name="favorite" type="checkbox"> 标为特别喜欢</label>
+    {% include 'ks_since.html' %}
+    <label>Chrome 调试端口 <input type="number" name="port" value="9222" min="0" max="65535"></label>
+    <button class="primary">开始提取</button>
+  </form>
+</section>
+<section>
+  <h2>召回旧档案或指定 ID</h2>
+  <form id="recall-form" data-post="/api/library/jobs">
+    <label>博主 ID 或直播站主页链接 <textarea name="ids" rows="4" placeholder="每行一个 ID"></textarea></label>
+    <label>从本机归档根目录读取候选 <input id="folder-root" value="{{ root }}"></label>
+    <button type="button" id="inspect-folders">读取目录候选</button>
+    <div id="folder-list"></div>
+    {% include 'ks_since.html' %}
+    <label>Chrome 调试端口 <input type="number" name="port" value="9222" min="0" max="65535"></label>
+    <label><input name="preview" type="checkbox"> 先核对主页与增量起点</label>
+    <button class="primary">开始召回</button>
+  </form>
+</section>
+</div>
+{% endblock %}

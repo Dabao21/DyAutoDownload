@@ -1,0 +1,306 @@
+"""Read creator profiles and liked works using the application's Chrome session."""
+
+import os
+import random
+import re
+import shutil
+import subprocess
+import time
+import unicodedata
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
+
+from playwright.sync_api import sync_playwright
+
+import ks_manager as legacy
+from ks_library import db, identities, is_numeric, mark_unavailable, parse_id, register, unavailable
+from ks_pipeline import check_login_status, cookie_string_to_list
+
+ORIGIN = "https://live.kuaishou.com"
+
+
+class SiteError(Exception):
+    pass
+
+
+class Missing(SiteError):
+    pass
+
+
+class Stopped(SiteError):
+    pass
+
+
+class Ambiguous(SiteError):
+    def __init__(self, candidates, message="候选主页归属需要确认"):
+        super().__init__(message)
+        self.candidates = candidates
+
+
+def check_stop():
+    if legacy.is_task_stopped():
+        raise Stopped("收到停止信号")
+
+
+def pause(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        check_stop()
+        time.sleep(min(0.25, max(0, end - time.monotonic())))
+
+
+@contextmanager
+def session(port=9222, log=print, headless=False):
+    with sync_playwright() as p:
+        browser = None
+        if port:
+            if not legacy.is_port_open(port):
+                candidates = [os.getenv("KS_CHROME"), shutil.which("google-chrome"),
+                              "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+                if os.name == "nt":
+                    candidates.extend([legacy.CHROME_PATH, str(Path(os.getenv("LOCALAPPDATA", "")) /
+                                      "Google/Chrome/Application/chrome.exe")])
+                chrome = next((str(c) for c in candidates if c and Path(c).is_file()), None)
+                if not chrome:
+                    raise SiteError("找不到 Google Chrome，可通过 KS_CHROME 指定可执行文件")
+                default = (legacy.CHROME_DEBUG_USER_DATA if os.name == "nt" else
+                           str(Path.home() / ".ks-auto-download" / "chrome"))
+                profile = Path(os.getenv("KS_CHROME_PROFILE", default)).expanduser()
+                profile.mkdir(parents=True, exist_ok=True)
+                launch_args = [chrome, f"--remote-debugging-port={port}", f"--user-data-dir={profile}"]
+                process_options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+                if os.name == "nt":
+                    process_options["creationflags"] = 0x00000008
+                else:
+                    process_options["start_new_session"] = True
+                subprocess.Popen(launch_args, **process_options)
+                log(f"已启动快手专用 Chrome，端口 {port}")
+                for _ in range(60):
+                    if legacy.is_port_open(port):
+                        break
+                    pause(0.25)
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=10000)
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+        else:
+            browser = p.chromium.launch(channel="chrome", headless=headless)
+            context = browser.new_context()
+        cookie = legacy.load_cookie_str()
+        if cookie and not context.cookies(ORIGIN):
+            context.add_cookies(cookie_string_to_list(cookie))
+        login = next((tab for tab in context.pages if
+                      urlsplit(tab.url).hostname == "live.kuaishou.com" and
+                      urlsplit(tab.url).path in ("", "/")), None)
+        if login is None:
+            login = context.new_page()
+            login.goto(ORIGIN, wait_until="domcontentloaded", timeout=30000)
+            login.wait_for_timeout(2000)
+        page = None
+        try:
+            if check_login_status(login):
+                if headless and not port:
+                    raise SiteError("无头浏览器需要已有登录 Cookie")
+                log("等待登录，请在快手专用 Chrome 窗口登录")
+                login.bring_to_front()
+            while check_login_status(login):
+                check_stop()
+                login.wait_for_timeout(1000)
+            log("快手登录已就绪")
+            page = context.new_page()
+            yield Site(page, log), context
+        finally:
+            if page and not page.is_closed():
+                page.close()
+            if not port:
+                browser.close()
+
+
+class Site:
+    def __init__(self, page, log):
+        self.page = page
+        self.log = log
+
+    def navigate(self, path, delay=1500):
+        check_stop()
+        response = self.page.goto(ORIGIN + path, wait_until="domcontentloaded", timeout=30000)
+        self.page.wait_for_timeout(delay)
+        return response
+
+    def public_page(self, route, author_id, cursor="", missing_profile=False):
+        check_stop()
+        query = urlencode({"principalId": author_id, "privacy": route, "count": 30 if route == "public" else 12,
+                           "hasMore": "true", "pcursor": cursor})
+        result = self.page.evaluate("""async (url) => {
+            const response = await fetch(url, {credentials: 'include', signal: AbortSignal.timeout(25000)});
+            if (!response.ok) return {http: response.status};
+            return await response.json();
+        }""", f"/live_api/profile/{route}?{query}")
+        data = result.get("data") or {} if isinstance(result, dict) else {}
+        if route == "public" and missing_profile and data.get("result") == 22 and data.get("list") == []:
+            raise Missing("主页只显示空档案，且作品接口返回主页不可用（22）")
+        if data.get("result") != 1 or not isinstance(data.get("list"), list):
+            raise SiteError(f"{route} 接口未返回有效列表（{data.get('result') or (result.get('http') if isinstance(result, dict) else None)}）")
+        return data
+
+    def profile(self, profile_id):
+        response = self.navigate(f"/profile/{profile_id}")
+        body = self.page.locator("body").inner_text(timeout=10000)
+        if (response and response.status == 404) or any(
+            line.strip() in {"用户不存在", "该用户不存在", "该页面不存在", "账号已注销", "该账号已注销"}
+            for line in body.splitlines()
+        ):
+            raise Missing("快手明确显示该主页不存在")
+        if check_login_status(self.page):
+            raise SiteError("快手登录已失效或主页未加载")
+        empty_shell = re.search(r"(?m)^0\s*粉丝\s*0\s*关注\s*0\s*作品(?:\s|$)", body) and "没有作品" in body
+        data = self.public_page("public", profile_id, missing_profile=bool(empty_shell))
+        name = next((item.get("author", {}).get("name") for item in data["list"]
+                     if (item.get("author") or {}).get("name")), "")
+        owners = {str(item["author"]["id"]) for item in data["list"]
+                  if (item.get("author") or {}).get("id")}
+        if owners and owners != {profile_id}:
+            raise SiteError(f"主页返回了不同的作者 ID：{', '.join(sorted(owners))}")
+        return name, data
+
+    def search(self, numeric, known_name=""):
+        self.navigate("/search?" + urlencode({"keyword": numeric}), delay=3000)
+        if check_login_status(self.page):
+            raise SiteError("快手登录已失效或搜索未加载")
+        result = self.page.evaluate(r"""(numeric) => {
+            const candidates = {};
+            for (const a of document.querySelectorAll('a[href*="/profile/"]')) {
+                const path = new URL(a.href).pathname.match(/^\/profile\/([A-Za-z0-9_-]+)\/?$/);
+                if (!path || !a.getClientRects().length) continue;
+                const card = a.closest('.section-list-authors .profile-card,[class*="search-user"],[class*="user-item"],[class*="UserItem"]');
+                if (!card) continue;
+                const name = (card.querySelector('.intro')?.innerText || '').trim();
+                const text = (card.innerText || '').trim().slice(0, 400);
+                const exact = new RegExp('(?:快手号|快手ID|用户ID|用户号)\\s*[：:]?\\s*' + numeric + '(?![0-9A-Za-z_-])', 'i').test(text);
+                const old = candidates[path[1]];
+                if (!old || exact) candidates[path[1]] = {id: path[1], label: text, name, exact};
+            }
+            const empty = document.body.innerText.split('\n').some(s =>
+                /^(未找到相关用户|没有找到相关用户|暂无搜索结果|未找到相关结果|暂无相关结果|没有搜索到相关内容)[。！!]?$/.test(s.trim()));
+            return {candidates: Object.values(candidates), empty};
+        }""", numeric)
+        exact = [c for c in result["candidates"] if c["exact"] and not is_numeric(c["id"])]
+        if len(exact) == 1:
+            return exact[0]["id"]
+        if len(result["candidates"]) == 1 and known_name:
+            candidate = result["candidates"][0]
+            normalize = lambda name: unicodedata.normalize("NFKC", name).strip()
+            if not is_numeric(candidate["id"]) and normalize(known_name) == normalize(candidate["name"]):
+                return candidate["id"]
+        if result["candidates"]:
+            raise Ambiguous(result["candidates"])
+        if result["empty"]:
+            raise Missing("数字 ID 搜索未找到匹配主页")
+        raise SiteError("搜索页面没有给出可确认的结果")
+
+    def pages(self, route, author_id, first=None):
+        cursor = ""
+        visited = set()
+        page_number = 0
+        while True:
+            data = first if page_number == 0 and first is not None else self.public_page(route, author_id, cursor)
+            page_number += 1
+            yield data["list"]
+            cursor = data.get("pcursor")
+            if cursor == "no_more" or (not cursor and data.get("hasMore") is not True):
+                return
+            if not cursor or cursor in visited or not data["list"]:
+                raise SiteError(f"{route} 第 {page_number} 页的游标无效，检查范围未完整覆盖")
+            visited.add(cursor)
+            prefix = "delay_liked" if route == "liked" else "delay_page"
+            lower = float(legacy.get_config(prefix + "_min", "3"))
+            upper = float(legacy.get_config(prefix + "_max", "6"))
+            self.log(f"{'喜欢列表' if route == 'liked' else author_id} 已读取第 {page_number} 页")
+            pause(random.uniform(lower, upper))
+
+
+def resolve(site, input_id, *, force=False, chosen=None, anchor=None, folder=None, use_folder=False):
+    with db() as conn:
+        author_id, alias, identity, author = identities(conn, input_id)
+        if anchor:
+            anchor_author, _, anchor_identity, anchor_row = identities(conn, anchor)
+            if author and author_id != anchor_author:
+                raise Ambiguous([{"id": input_id, "label": f"已有档案 {author_id}", "owner": author_id, "anchor": anchor_author}],
+                                "两个本地档案发生冲突")
+            author_id, identity, author = anchor_author, anchor_identity, anchor_row
+        current = identity.get("profile_id") if alias.get("kind") != "historical" or force else None
+        skipped = unavailable(conn, input_id, current)
+        numeric = input_id if is_numeric(input_id) else next((row[0] for row in conn.execute(
+            "SELECT id FROM ks_alias WHERE author_id=? AND kind='numeric' ORDER BY verified_at DESC,id",
+            (author_id,))), None)
+    if skipped and not force:
+        raise Missing(skipped["reason"])
+    if folder and author.get("folder_path") and folder != author["folder_path"] and not use_folder:
+        raise Ambiguous([], f"同一 ID 已登记目录 {author['folder_path']}，请指定写入目录")
+    if folder and not author:
+        parts = Path(folder).name.rsplit(maxsplit=1)
+        nickname = parts[0] if len(parts) == 2 and parts[1] == input_id else ""
+        register(input_id, author_id, None, name=nickname, folder=folder)
+        with db() as conn:
+            author = get(conn, "SELECT * FROM authors WHERE id=?", (author_id,))
+    new_numeric = None
+    known_name = author.get("name") or ""
+    if chosen:
+        proposed = parse_id(chosen)
+        if is_numeric(proposed):
+            new_numeric = proposed
+            proposed = site.search(proposed, known_name)
+        name, first = site.profile(proposed)
+    else:
+        proposed = current or (None if is_numeric(input_id) else input_id)
+        dead_profile = None
+        if proposed:
+            try:
+                name, first = site.profile(proposed)
+            except Missing as exc:
+                dead_profile = proposed
+                if not numeric:
+                    mark_unavailable(input_id, author_id if author else None, str(exc))
+                    raise
+        if not proposed or dead_profile:
+            try:
+                proposed = site.search(numeric, known_name)
+                name, first = site.profile(proposed)
+            except Missing as exc:
+                for value in {numeric, input_id, dead_profile} - {None}:
+                    mark_unavailable(value, author_id if author else None, str(exc))
+                raise
+            if dead_profile and dead_profile != proposed:
+                mark_unavailable(dead_profile, author_id if author else None, "旧主页已失效，已找到新主页")
+        if alias.get("kind") == "historical" and not force:
+            raise Ambiguous([{"id": proposed, "label": name}], "历史字符 ID 需要确认归属")
+    with db() as conn:
+        owner_id, _, _, owner = identities(conn, proposed)
+    if owner and owner_id != author_id and (author or folder or anchor):
+        raise Ambiguous([{"id": proposed, "label": name, "owner": owner_id, "anchor": author_id}],
+                        "同一个快手主页对应两个本地档案，请先核对归属")
+    if owner and owner_id != author_id:
+        author_id, author = owner_id, owner
+    try:
+        register(input_id, author_id, proposed, name, folder, extra_id=new_numeric)
+    except ValueError as exc:
+        raise Ambiguous([{"id": proposed, "label": name}], str(exc)) from exc
+    site.log(f"{input_id} → {proposed} · {name or author_id}")
+    return author_id, proposed, name, first
+
+
+def work_date(item):
+    for key in ("timestamp", "createTime", "publishTime", "uploadTime"):
+        try:
+            stamp = int(item.get(key))
+            if stamp > 100000000000:
+                stamp /= 1000
+            if 946684800 <= stamp <= 4102444800:
+                return datetime.fromtimestamp(stamp).date().isoformat()
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    for url in [item.get("poster"), item.get("playUrl"), *(item.get("imgUrls") or [])]:
+        value = legacy.extract_work_date(url) if isinstance(url, str) else ""
+        if value:
+            return value
+    return ""

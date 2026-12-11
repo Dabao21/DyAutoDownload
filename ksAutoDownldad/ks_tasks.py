@@ -1,0 +1,628 @@
+"""Runs recoverable archive jobs. Download URLs live only for the current scan."""
+
+import json
+import os
+import random
+import re
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import requests
+
+import ks_manager as legacy
+from ks_library import (archive_paths, archive_root, cleanup, db, excluded, get, identities, now,
+                        official_stats, parse_id, pending_for, register, settle_work, unavailable)
+from ks_site import Ambiguous, Missing, SiteError, Stopped, check_stop, pause, resolve, session, work_date
+
+LOCK = threading.Lock()
+PAUSE = threading.Event()
+PROGRESS = {"id": None, "log": "", "message": "空闲"}
+IDLE_AUTHOR_STATES = {"no_updates", "complete", "preview", "skipped", "registered", "ignored", "approved", "not_due"}
+DETAILS = {
+    "complete": "已完成", "partial": "存在待处理项", "failed": "失败",
+    "stopped": "已停止", "no_updates": "无新作品", "approval": "超阈值，待确认",
+    "threshold_met": "达到 95% 完成线，仍有作品待续传", "pending": "低于 95% 完成线，待继续下载",
+    "ambiguous": "身份或目录待确认", "baseline": "需要选择增量起点", "interrupted": "检查中断",
+    "registered": "身份已确认", "preview": "预览完成", "skipped": "已跳过", "ignored": "已忽略",
+    "approved": "已批准", "conflict": "作品归属待核对",
+    "running": "处理中", "waiting": "等待处理", "unavailable": "主页不可用 ID",
+    "not_due": "未到追更时间", "nothing_due": "本轮没有到期博主",
+}
+
+
+def request_pause(paused):
+    if paused:
+        PAUSE.set()
+    else:
+        PAUSE.clear()
+
+
+def check_pause():
+    while PAUSE.is_set():
+        check_stop()
+        PROGRESS["message"] = "任务已暂停"
+        time.sleep(0.25)
+    check_stop()
+
+
+def log(message):
+    print(message, flush=True)
+    PROGRESS["log"] = (PROGRESS["log"] + message + "\n")[-30000:]
+    PROGRESS["message"] = message
+
+
+def status():
+    return {"running": LOCK.locked(), "task_id": PROGRESS["id"], "log": PROGRESS["log"],
+            "message": PROGRESS["message"]}
+
+
+def launch(kind, params):
+    if not LOCK.acquire(blocking=False):
+        raise ValueError("已有快手任务在运行")
+    try:
+        legacy.reset_task_stop()
+        PAUSE.clear()
+        PROGRESS.update(log="", message="正在启动")
+        with db() as conn:
+            task_id = conn.execute("INSERT INTO ks_task(kind,params,state,started_at) VALUES (?,?,'running',?)",
+                                   (kind, json.dumps(params, ensure_ascii=False), now())).lastrowid
+        PROGRESS["id"] = task_id
+        threading.Thread(target=run, args=(task_id, kind, params), daemon=True).start()
+        return task_id
+    except BaseException:
+        LOCK.release()
+        raise
+
+
+def begin(task_id, entry):
+    with db() as conn:
+        conn.execute("""INSERT OR IGNORE INTO ks_task_author(task_id,input_id,state,name,folder,position)
+                     VALUES (?,?,'waiting',?,?,?)""",
+                     (task_id, entry["id"], entry.get("name"), entry.get("folder"), entry.get("position")))
+
+
+def result(task_id, input_id, state, message=None, **values):
+    values.update(state=state, message=message or DETAILS.get(state, state))
+    with db() as conn:
+        conn.execute("UPDATE ks_task_author SET " + ", ".join(f"{key}=?" for key in values) +
+                     " WHERE task_id=? AND input_id=?", (*values.values(), task_id, input_id))
+    if state != "running":
+        log(f"{input_id} · {values['message']}")
+
+
+def policy(input_id, likes=False, fresh=False):
+    with db() as conn:
+        author_id, alias, identity, _ = identities(conn, input_id)
+        profile = identity.get("profile_id") if alias.get("kind") != "historical" else None
+        dead = unavailable(conn, input_id, profile)
+        if dead:
+            return author_id, f"主页不可用 ID：{dead['reason']}"
+        if likes and excluded(conn, input_id, author_id):
+            return author_id, "已排除喜欢列表提取"
+        if likes and identity.get("tracking") == "archive":
+            return author_id, "只保留归档"
+        baseline = identity.get("baseline")
+        if likes and fresh and baseline and baseline[:10] > (
+                date.today() - timedelta(days=int(legacy.get_config("liked_update_days", "7")))).isoformat():
+            return author_id, "最近已完整检查"
+        return author_id, None
+
+
+def next_tracking_check(baseline, days):
+    try:
+        checked = datetime.fromisoformat(baseline)
+        if checked.tzinfo is not None:
+            checked = checked.astimezone().replace(tzinfo=None)
+        return checked + timedelta(days=days)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def liked_entries(site, params, task_id):
+    profile = params["my_id"]
+    site.navigate(f"/profile/{profile}")
+    position = accepted = 0
+    seen = set()
+    first_n = params.get("first_n", False)
+    for items in site.pages("liked", profile):
+        for item in items:
+            check_stop()
+            position += 1
+            if not first_n and position > params["end"]:
+                return
+            if not first_n and position < params["start"]:
+                continue
+            author = item.get("author") or {}
+            if not author.get("id"):
+                continue
+            input_id = parse_id(author["id"])
+            anchor, reason = policy(input_id, likes=True, fresh=first_n)
+            if anchor in seen:
+                continue
+            seen.add(anchor)
+            entry = {"id": input_id, "name": author.get("name", ""), "position": position}
+            begin(task_id, entry)
+            if reason:
+                result(task_id, input_id, "skipped", reason, author_id=anchor)
+                continue
+            completed = yield entry
+            if completed:
+                accepted += 1
+            if first_n and accepted >= params["end"]:
+                return
+    if first_n and accepted < params["end"]:
+        log(f"喜欢列表已读完，找到 {accepted} 位符合条件的博主，目标 {params['end']} 位")
+
+
+def scan(site, profile, first, since="", targets=None, on_page=None):
+    found = {}
+    complete = True
+    error = ""
+    missing_id = False
+    try:
+        for page in site.pages("public", profile, first):
+            check_pause()
+            discovered = []
+            for item in page:
+                identifier = item.get("id")
+                if not identifier:
+                    missing_id = True
+                    continue
+                work_id = str(identifier)
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", work_id):
+                    missing_id = True
+                    continue
+                owner = (item.get("author") or {}).get("id")
+                if owner and str(owner) != profile:
+                    raise SiteError("作品分页返回了不同博主，已停止此博主的检查")
+                if targets is not None and work_id not in targets:
+                    continue
+                published = work_date(item)
+                if targets is None and since and published and published < since:
+                    continue
+                if work_id not in found:
+                    found[work_id] = (published, item)
+                    discovered.append((work_id, published))
+            if on_page and discovered:
+                on_page(discovered)
+            if targets is not None and targets <= found.keys():
+                break
+    except Exception as exc:
+        complete = False
+        error = str(exc)
+    if missing_id:
+        complete = False
+        error = error or "列表包含没有可识别 ID 的作品"
+    return found, complete, error
+
+
+def media_slots(item):
+    slots = {}
+    video = item.get("playUrl")
+    if isinstance(video, str) and video:
+        slots["video"] = (video, ".mp4")
+    images = item.get("imgUrls") or []
+    if isinstance(images, list):
+        for index, url in enumerate(images, 1):
+            url = url if isinstance(url, str) else ""
+            slots[f"image:{index}"] = (url, ".webp" if ".webp" in url else ".jpg")
+    return slots
+
+
+def real_size(path):
+    try:
+        return path.stat().st_size if path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def plan(task_id, input_id, author_id, folder, found):
+    queued = []
+    target_count = 0
+    with db() as conn:
+        source_folders = [Path(path) for path in archive_paths(conn, author_id) if Path(path).is_absolute()]
+        for work_id, (published, item) in found.items():
+            previous = get(conn, "SELECT * FROM works WHERE work_id=?", (work_id,))
+            pending_owner = get(conn, """SELECT a.author_id FROM ks_task_work w JOIN ks_task_author a
+                ON a.task_id=w.task_id AND a.input_id=w.input_id WHERE w.work_id=? AND a.author_id IS NOT NULL
+                AND w.state NOT IN ('review','conflict') LIMIT 1""", (work_id,)).get("author_id")
+            if (previous and previous["author_id"] != author_id) or pending_owner not in (None, author_id):
+                conn.execute("""INSERT OR REPLACE INTO ks_task_work(task_id,input_id,work_id,published,state,note)
+                                VALUES (?,?,?,?,'conflict',?)""",
+                             (task_id, input_id, work_id, published, "作品已关联另一位本地博主"))
+                target_count += 1
+                continue
+            if conn.execute("""SELECT 1 FROM ks_manual WHERE work_id=? AND author_id=?""", (work_id, author_id)).fetchone():
+                continue
+            saved = {row["slot"]: dict(row) for row in conn.execute("SELECT * FROM ks_media WHERE work_id=?", (work_id,))}
+            slots = media_slots(item)
+            for slot, record in saved.items():
+                if slot not in slots and record["state"] == "complete":
+                    path = Path(record["path"])
+                    if path.is_symlink() or not record["size"] or real_size(path) != record["size"]:
+                        conn.execute("""UPDATE ks_media SET state='pending',error=?
+                                     WHERE work_id=? AND slot=?""", ("已登记文件缺失或大小不符", work_id, slot))
+            work_queue = []
+            for slot, (url, extension) in slots.items():
+                name = work_id + (f"_{slot.split(':')[1]}" if slot.startswith("image:") else "")
+                path = folder / (name + extension)
+                existing = saved.get(slot, {})
+                if existing.get("state") == "complete":
+                    saved_path = Path(existing["path"])
+                    if not saved_path.is_symlink() and real_size(saved_path) == existing["size"] and existing["size"]:
+                        continue
+                if not existing:
+                    extensions = legacy.VIDEO_EXTS if slot == "video" else legacy.PHOTO_EXTS
+                    path = next((source / (name + ext) for source in source_folders for ext in extensions
+                                 if not (source / (name + ext)).is_symlink() and real_size(source / (name + ext))), path)
+                if previous and not existing:
+                    old_path = Path(previous["file_path"]) if previous.get("file_path") else None
+                    if old_path and old_path.is_absolute() and not old_path.is_symlink() and (
+                            old_path.parent in source_folders) and (
+                            (slot == "video" and old_path.suffix.lower() in legacy.VIDEO_EXTS) or
+                            (slot != "video" and old_path.stem == name and old_path.suffix.lower() in legacy.PHOTO_EXTS)
+                    ) and real_size(old_path):
+                        path = old_path
+                size = real_size(path) if not existing and not path.is_symlink() else 0
+                state = "complete" if size else "pending"
+                conn.execute("""INSERT OR REPLACE INTO ks_media(work_id,slot,path,size,state,error)
+                               VALUES (?,?,?,?,?,NULL)""", (work_id, slot, str(path), size, state))
+                if not size and url:
+                    work_queue.append((work_id, slot, path, url))
+            if not work_queue and settle_work(conn, work_id, author_id, published):
+                continue
+            target_count += 1
+            conn.execute("""INSERT OR REPLACE INTO ks_task_work(task_id,input_id,work_id,published,note)
+                            VALUES (?,?,?,?,?)""",
+                         (task_id, input_id, work_id, published, "" if work_queue else "本次未拿到缺失媒体的地址"))
+            queued.extend(work_queue)
+    return queued, target_count
+
+
+def download_one(entry):
+    work_id, slot, path, url = entry
+    headers = {"Referer": "https://live.kuaishou.com/", "Accept-Encoding": "identity"}
+    error = ""
+    for attempt in range(3):
+        temp = None
+        try:
+            check_pause()
+            if urlsplit(url).scheme not in ("http", "https"):
+                raise ValueError("媒体地址格式无效")
+            with requests.get(url, headers=headers, stream=True, timeout=(10, 20)) as response:
+                response.raise_for_status()
+                expected = int(response.headers.get("Content-Length") or 0)
+                mime = response.headers.get("Content-Type", "").lower()
+                if response.status_code != 200 or mime.startswith(("text/", "application/json")):
+                    raise ValueError("CDN 未返回完整媒体文件")
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".ks-", suffix=".part", delete=False) as output:
+                    temp = Path(output.name)
+                    for chunk in response.iter_content(chunk_size=262144):
+                        check_pause()
+                        output.write(chunk)
+                size = temp.stat().st_size
+                if not size or (expected and expected != size):
+                    raise ValueError("媒体文件大小与响应不符")
+                os.replace(temp, path)
+                with db() as conn:
+                    conn.execute("UPDATE ks_media SET state='complete',size=?,error=NULL WHERE work_id=? AND slot=?",
+                                 (size, work_id, slot))
+                return
+        except Stopped:
+            break
+        except requests.RequestException as exc:
+            error = f"CDN 请求失败（{exc.response.status_code if exc.response is not None else type(exc).__name__}）"
+            if exc.response is not None and exc.response.status_code in (401, 403, 404, 410):
+                break
+        except (OSError, ValueError) as exc:
+            error = str(exc)
+        finally:
+            if temp:
+                temp.unlink(missing_ok=True)
+    with db() as conn:
+        conn.execute("UPDATE ks_media SET state='pending',error=? WHERE work_id=? AND slot=?",
+                     (error or "下载中断", work_id, slot))
+
+
+def update_counts(conn, author_id, folder):
+    photo = video = size = 0
+    for path in folder.iterdir():
+        if path.suffix.lower() in legacy.MEDIA_EXTS and path.is_file():
+            size += real_size(path)
+            if path.suffix.lower() in legacy.PHOTO_EXTS:
+                photo += 1
+            else:
+                video += 1
+    conn.execute("UPDATE authors SET photo_count=?, video_count=?, folder_size=? WHERE id=?",
+                 (photo, video, size, author_id))
+
+
+def process(site, task_id, entry, params, kind, processed):
+    input_id = entry["id"]
+    with db() as conn:
+        anchor, _, _, _ = identities(conn, entry.get("anchor", input_id))
+    if kind == "likes" and not params.get("download"):
+        register(input_id, anchor, None, entry.get("name", ""))
+        if params.get("favorite"):
+            legacy.set_favorite(anchor)
+        result(task_id, input_id, "registered", "从喜欢列表登记", author_id=anchor)
+        processed.add(anchor)
+        return True
+    anchor, profile, name, first = resolve(
+        site, input_id, force=entry.get("force", False), chosen=entry.get("chosen"),
+        anchor=entry.get("anchor"), folder=entry.get("folder"), use_folder=entry.get("use_folder", False))
+    if anchor in processed:
+        result(task_id, input_id, "skipped", "任务已处理同一博主", author_id=anchor)
+        return False
+    if kind == "likes":
+        _, reason = policy(input_id, likes=True, fresh=params.get("first_n", False))
+        if reason:
+            result(task_id, input_id, "skipped", reason, author_id=anchor)
+            return False
+    processed.add(anchor)
+    with db() as conn:
+        _, _, identity, author = identities(conn, anchor)
+    since = params.get("since")
+    if since is None:
+        since = (identity.get("baseline") or "")[:10] or None
+        if since is None and not (author.get("folder_path") or author.get("downloaded_count") or author.get("last_checked")):
+            since = ""
+    if kind == "likes" and params.get("favorite"):
+        legacy.set_favorite(anchor)
+    if kind == "verify":
+        result(task_id, input_id, "registered", author_id=anchor, name=name)
+        return True
+    if params.get("preview"):
+        if since is None:
+            result(task_id, input_id, "preview", f"主页 {profile} · 请选择增量起点",
+                   author_id=anchor, name=name, folder=author.get("folder_path"), since=since)
+            return True
+        result(task_id, input_id, "running", author_id=anchor, name=name, since=since)
+        found, complete, error = scan(site, profile, first, since)
+        if not complete:
+            result(task_id, input_id, "interrupted", f"预览中断，已发现 {len(found)} 条 · {error}",
+                   found=len(found))
+            return False
+        result(task_id, input_id, "preview", f"主页 {profile} · 起点 {since or '全量'}",
+               author_id=anchor, name=name, folder=author.get("folder_path"), since=since, found=len(found))
+        return True
+    retry = entry.get("retry")
+    targets = pending_for(retry, entry.get("source_id", input_id)) if retry else None
+    if targets is not None and entry.get("work"):
+        targets.intersection_update({entry["work"]})
+    if retry and not targets:
+        result(task_id, input_id, "no_updates", "没有待续传作品", author_id=anchor)
+        return True
+    if since is None and targets is None:
+        result(task_id, input_id, "baseline", "请选择增量起点。旧检查时间 " + (author.get("last_checked") or "无"),
+               author_id=anchor, name=name, folder=author.get("folder_path"))
+        return True
+    result(task_id, input_id, "running", author_id=anchor, name=name, since=since)
+    stamp = now()
+    def persist_discovery(discovered):
+        with db() as conn:
+            conn.executemany("""INSERT OR IGNORE INTO ks_task_work(task_id,input_id,work_id,published,state)
+                             VALUES (?,?,?,?,'review')""",
+                             [(task_id, input_id, work_id, published) for work_id, published in discovered])
+
+    found, complete, error = scan(site, profile, first, since or "", targets, persist_discovery)
+    log(f"{input_id} · 时间范围内找到 {len(found)} 条作品" + (f" · {error}" if error else ""))
+    threshold = int(legacy.get_config("works_confirm_threshold", "400"))
+    if targets is None and len(found) > threshold and not entry.get("approved"):
+        with db() as conn:
+            conn.execute("UPDATE authors SET need_confirm=1,works_count=? WHERE id=?", (len(found), anchor))
+        result(task_id, input_id, "approval", f"范围内发现 {len(found)} 条作品，超过阈值 {threshold}",
+               found=len(found))
+        return True
+    folder_path = author.get("folder_path")
+    folder = Path(folder_path) if folder_path else archive_root() / legacy.sanitize_dirname(f"{name or anchor} {anchor}")
+    if folder_path and (not folder.is_absolute() or not folder.is_dir()):
+        raise SiteError(f"已登记的目录目前不可用：{folder}")
+    folder.mkdir(parents=True, exist_ok=True)
+    register(input_id, anchor, profile, name, str(folder))
+    queued, target_count = plan(task_id, input_id, anchor, folder, found)
+    if targets is not None:
+        log(f"{input_id} · 续传目标 {len(targets)} 条，重新找到 {len(found)} 条，刷新 {len(queued)} 个媒体地址")
+        missing = targets - found.keys()
+        with db() as conn:
+            for work_id in missing:
+                source = get(conn, """SELECT published FROM ks_task_work WHERE task_id=? AND input_id=? AND work_id=?""",
+                             (retry, entry.get("source_id", input_id), work_id))
+                conn.execute("""INSERT OR IGNORE INTO ks_task_work(task_id,input_id,work_id,published,note)
+                             VALUES (?,?,?,?,?)""", (task_id, input_id, work_id, source.get("published"),
+                                                     "本次未重新提取到该作品"))
+        target_count += len(missing)
+    else:
+        with db() as conn:
+            unknown = any(not value[0] for value in found.values())
+            if complete:
+                # Delaying the checkpoint until discovery is durable keeps pending works recoverable.
+                conn.execute("""UPDATE ks_identity SET baseline=MAX(COALESCE(baseline,''),?)
+                             WHERE author_id=?""", (stamp, anchor))
+                if entry.get("approval_task"):
+                    conn.execute("""UPDATE ks_task_author SET state='approved',message=?
+                                 WHERE task_id=? AND input_id=? AND state='approval'""",
+                                 (f"已批准，后续见任务 #{task_id}", entry["approval_task"], entry["source_id"]))
+                    reconcile(conn, {entry["approval_task"]})
+                conn.execute("""UPDATE authors SET last_checked=?,works_count=?,need_confirm=EXISTS
+                             (SELECT 1 FROM ks_task_author WHERE author_id=? AND state='approval')
+                             WHERE id=?""", (stamp, len(found), anchor, anchor))
+            if unknown:
+                log(f"{input_id} · 日期未知的作品也纳入本轮检查")
+    with db() as conn:
+        conn.execute("UPDATE ks_task_author SET found=?,target=?,folder=? WHERE task_id=? AND input_id=?",
+                     (len(found), target_count, str(folder), task_id, input_id))
+    if queued and not legacy.is_task_stopped():
+        log(f"{input_id} · 开始下载 {len(queued)} 个媒体文件")
+        # The media URLs are direct CDN URLs. The browser login remains scoped to Kuaishou.
+        with ThreadPoolExecutor(max_workers=params.get("workers", 4)) as pool:
+            for index, _ in enumerate(pool.map(download_one, queued), 1):
+                if index == len(queued) or index % 20 == 0:
+                    log(f"{input_id} · 已处理 {index}/{len(queued)} 个媒体文件")
+    with db() as conn:
+        work_rows = conn.execute("""SELECT work_id,published FROM ks_task_work
+            WHERE task_id=? AND input_id=? AND state='pending'""", (task_id, input_id)).fetchall()
+        for work in work_rows:
+            if work["work_id"] in found:
+                settle_work(conn, work["work_id"], anchor, work["published"])
+        earlier_jobs = {r[0] for r in conn.execute("""SELECT task_id FROM ks_task_author
+                            WHERE author_id=? AND task_id<>? AND state IN ('pending','threshold_met','interrupted')""",
+                                                      (anchor, task_id))}
+        reconcile(conn, earlier_jobs)
+        remaining = conn.execute("""SELECT COUNT(*) FROM ks_task_work
+            WHERE task_id=? AND input_id=? AND state IN ('pending','conflict')""", (task_id, input_id)).fetchone()[0]
+        conn.execute("DELETE FROM ks_task_work WHERE task_id=? AND input_id=? AND state='review'",
+                     (task_id, input_id))
+        official_stats(conn, anchor)
+        update_counts(conn, anchor, folder)
+    done = target_count - remaining
+    if legacy.is_task_stopped() or not complete:
+        state = "interrupted"
+    elif remaining:
+        state = "threshold_met" if done * 100 >= target_count * 95 else "pending"
+    else:
+        state = "complete" if target_count else "no_updates"
+    result(task_id, input_id, state, f"{DETAILS[state]} · {done}/{target_count} 条目标作品" +
+           (f" · {error}" if error else ""), found=len(found), completed=done, target=target_count)
+    return True
+
+
+def run(task_id, kind, params):
+    fatal = ""
+    try:
+        entries = params.get("entries", [])
+        tracking_days = int(legacy.get_config("tracking_update_days", "7")) if kind == "tracking" else 0
+        started = datetime.now()
+        ready = []
+        seen = set()
+        for entry in entries:
+            if kind == "tracking":
+                with db() as conn:
+                    anchor, _, identity, _ = identities(conn, entry["id"])
+                if identity.get("profile_id"):
+                    entry = {**entry, "id": identity["profile_id"], "anchor": anchor}
+            begin(task_id, entry)
+            if kind == "tracking":
+                if identity.get("tracking") != "track":
+                    result(task_id, entry["id"], "skipped", "已退出追更名单", author_id=anchor)
+                    continue
+                due = next_tracking_check(identity.get("baseline"), tracking_days)
+                if due and started < due:
+                    result(task_id, entry["id"], "not_due",
+                           f"下次可检查 {due:%Y-%m-%d %H:%M:%S}", author_id=anchor)
+                    continue
+            anchor, reason = policy(entry["id"])
+            anchor = entry.get("anchor", anchor)
+            if reason and not entry.get("force"):
+                result(task_id, entry["id"], "unavailable", reason, author_id=anchor)
+            elif anchor in seen:
+                if any(item["id"] == entry["id"] for item in ready):
+                    continue
+                result(task_id, entry["id"], "skipped", "任务已包含同一博主", author_id=anchor)
+            else:
+                seen.add(anchor)
+                ready.append(entry)
+        if ready or kind == "likes":
+            with session(params.get("port", 9222), log, params.get("headless", False)) as (site, _):
+                iterator = liked_entries(site, params, task_id) if kind == "likes" else iter(ready)
+                value = None
+                processed = set()
+                while True:
+                    try:
+                        entry = iterator.send(value) if kind == "likes" else next(iterator)
+                    except StopIteration:
+                        break
+                    check_pause()
+                    input_id = entry["id"]
+                    value = False
+                    try:
+                        if processed and (kind != "likes" or params.get("download")):
+                            pause(random.uniform(float(legacy.get_config("delay_author_min", "8")),
+                                                 float(legacy.get_config("delay_author_max", "15"))))
+                        result(task_id, input_id, "running")
+                        value = process(site, task_id, entry, params, kind, processed)
+                    except Ambiguous as exc:
+                        result(task_id, input_id, "ambiguous", str(exc),
+                               candidates=json.dumps(exc.candidates, ensure_ascii=False))
+                    except Missing as exc:
+                        result(task_id, input_id, "skipped" if kind == "likes" else "unavailable",
+                               f"主页不可用 ID：{exc}")
+                    except Stopped:
+                        result(task_id, input_id, "interrupted")
+                        raise
+                    except Exception as exc:
+                        result(task_id, input_id, "failed", str(exc))
+    except Stopped as exc:
+        fatal = str(exc)
+    except Exception as exc:
+        fatal = str(exc)
+        log(f"任务中断 · {fatal}")
+    finally:
+        try:
+            with db() as conn:
+                conn.execute("UPDATE ks_task_author SET state='interrupted' WHERE task_id=? AND state='running'", (task_id,))
+                if fatal:
+                    conn.execute("UPDATE ks_task_author SET state='interrupted',message=? WHERE task_id=? AND state='waiting'", (fatal, task_id))
+                states = [row[0] for row in conn.execute("SELECT state FROM ks_task_author WHERE task_id=?", (task_id,))]
+                if legacy.is_task_stopped():
+                    state = "stopped"
+                elif fatal:
+                    state = "failed"
+                elif not states and kind == "likes":
+                    state = "no_updates"
+                elif kind == "tracking" and states and all(s == "not_due" for s in states):
+                    state = "nothing_due"
+                elif all(s in IDLE_AUTHOR_STATES for s in states):
+                    state = "complete"
+                elif states and all(s in {"failed", "unavailable"} for s in states):
+                    state = "failed"
+                else:
+                    state = "partial"
+                conn.execute("UPDATE ks_task SET state=?,ended_at=?,error=? WHERE id=?", (state, now(), fatal, task_id))
+            log(f"任务 #{task_id} · {DETAILS[state]}")
+            cleanup()
+        finally:
+            LOCK.release()
+
+
+def reconcile(conn, task_ids):
+    for task_id in task_ids:
+        rows = conn.execute("""SELECT input_id,target,state FROM ks_task_author
+                              WHERE task_id=? AND state IN ('pending','threshold_met','interrupted')""", (task_id,)).fetchall()
+        for row in rows:
+            remaining = conn.execute("""SELECT COUNT(*) FROM ks_task_work WHERE task_id=? AND input_id=?
+                AND state IN ('pending','conflict')""", (task_id, row["input_id"])).fetchone()[0]
+            done = max(0, row["target"] - remaining)
+            if row["state"] == "interrupted":
+                conn.execute("UPDATE ks_task_author SET completed=? WHERE task_id=? AND input_id=?",
+                             (done, task_id, row["input_id"]))
+                continue
+            state = "complete" if not remaining else "threshold_met" if done * 100 >= row["target"] * 95 else "pending"
+            conn.execute("""UPDATE ks_task_author SET state=?,completed=?,message=?
+                         WHERE task_id=? AND input_id=?""", (state, done, DETAILS[state], task_id, row["input_id"]))
+        states = [r[0] for r in conn.execute("SELECT state FROM ks_task_author WHERE task_id=?", (task_id,))]
+        if states and all(state in IDLE_AUTHOR_STATES for state in states):
+            conn.execute("UPDATE ks_task SET state='complete' WHERE id=? AND state='partial'", (task_id,))
+
+
+def finalize(task_id, input_id, work_id, note):
+    with db() as conn:
+        row = get(conn, """SELECT a.author_id,w.state FROM ks_task_work w JOIN ks_task_author a
+            ON a.task_id=w.task_id AND a.input_id=w.input_id WHERE w.task_id=? AND w.input_id=? AND w.work_id=?""",
+                  (task_id, input_id, work_id))
+        if row.get("state") != "pending":
+            raise ValueError("该作品已处理")
+        stamp = now()
+        conn.execute("INSERT OR REPLACE INTO ks_manual VALUES (?,?,?,?)", (work_id, row["author_id"], note, stamp))
+        conn.execute("""UPDATE ks_task_work SET state='manual',note=?,confirmed_at=? WHERE work_id=? AND state='pending'
+                     AND EXISTS(SELECT 1 FROM ks_task_author a WHERE a.task_id=ks_task_work.task_id
+                         AND a.input_id=ks_task_work.input_id AND a.author_id=?)""",
+                     (note, stamp, work_id, row["author_id"]))
+        job_ids = {r[0] for r in conn.execute("""SELECT task_id FROM ks_task_author
+                                                WHERE author_id=?""", (row["author_id"],))}
+        reconcile(conn, job_ids)
