@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS ks_unavailable (
 CREATE TABLE IF NOT EXISTS ks_excluded (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ks_task (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, params TEXT NOT NULL,
-    state TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, error TEXT
+    state TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, error TEXT, log TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS ks_task_author (
     task_id INTEGER NOT NULL, input_id TEXT NOT NULL, author_id TEXT,
@@ -90,6 +90,8 @@ def init(recover=False):
     legacy.init_db()
     with db() as conn:
         conn.executescript(SCHEMA)
+        if "log" not in {column[1] for column in conn.execute("PRAGMA table_info(ks_task)")}:
+            conn.execute("ALTER TABLE ks_task ADD COLUMN log TEXT NOT NULL DEFAULT ''")
         conn.execute("""
             INSERT OR IGNORE INTO ks_alias(id,author_id,kind)
             SELECT id,id,CASE WHEN id <> '' AND id NOT GLOB '*[^0-9]*'

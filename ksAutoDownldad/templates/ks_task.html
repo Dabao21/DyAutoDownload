@@ -9,13 +9,18 @@
 <button data-action="{{ url_for('ks_task_action',task_id=job.id) }}" data-payload='{"action":"pause"}'>暂停</button>
 <button data-action="{{ url_for('ks_task_action',task_id=job.id) }}" data-payload='{"action":"resume"}'>继续</button>
 <button data-action="{{ url_for('ks_stop',task_id=job.id) }}">停止</button></div>
-<pre id="task-log" data-task="{{ job.id }}">正在等待进度…</pre>
 {% elif job.state in ('interrupted','stopped','failed') %}
 {% if can_restart %}
 <button data-action="{{ endpoint }}" data-payload='{"action":"restart"}'>重新运行任务</button>
 {% else %}
 <a href="{{ url_for('ks_authors',tracking='track') }}">重新设置追更批次</a>
 {% endif %}
+{% endif %}
+{% if job.state == 'running' %}
+<p id="task-live-status" role="status">正在等待进度…</p>
+<pre id="task-log" data-task="{{ job.id }}" aria-label="任务实时日志"></pre>
+{% elif job.log %}
+<details><summary>查看任务日志（最近记录）</summary><pre>{{ job.log }}</pre></details>
 {% endif %}
 {% for row in rows %}
 <section class="task-row">

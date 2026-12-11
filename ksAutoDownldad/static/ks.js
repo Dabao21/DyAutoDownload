@@ -279,6 +279,7 @@
 
   const taskLog = document.getElementById("task-log");
   if (taskLog) {
+    const liveStatus = document.getElementById("task-live-status");
     let active = true;
     window.addEventListener("beforeunload", () => active = false);
     async function poll() {
@@ -286,11 +287,20 @@
       try {
         const data = await api("/api/library/status");
         if (data.task_id === Number(taskLog.dataset.task)) {
-          taskLog.textContent = data.log + (data.message === "任务已暂停" ? "\n任务已暂停" : "");
-          taskLog.scrollTop = taskLog.scrollHeight;
+          if (liveStatus.textContent !== data.message) liveStatus.textContent = data.message;
+          if (taskLog.textContent !== data.log) {
+            const atBottom = taskLog.scrollHeight - taskLog.scrollTop - taskLog.clientHeight < 12;
+            taskLog.textContent = data.log;
+            if (atBottom) taskLog.scrollTop = taskLog.scrollHeight;
+          }
           if (!data.running) { setTimeout(() => location.reload(), 1000); return; }
+        } else {
+          location.reload();
+          return;
         }
-      } catch {}
+      } catch {
+        liveStatus.textContent = "进度连接中断，正在重试…";
+      }
       setTimeout(poll, 900);
     }
     poll();

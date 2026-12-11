@@ -5,7 +5,7 @@
 <p class="muted">{{ author.id }}{% if identity.profile_id %} · 当前主页 {{ identity.profile_id }}{% endif %}
   · 关联 ID {{ author.id }}{% for id in identity.aliases %}{% if id != author.id %} / {{ id }}{% endif %}{% endfor %}</p>
 <p>追更状态 {{ {'track':'继续追更','archive':'只保留归档'}.get(identity.tracking,'待决定') }}
-  · 归档基准 {{ identity.baseline or '未确认' }} · {{ author.photo_count }} 张图片 · {{ author.video_count }} 个视频</p>
+  · 增量起点 {{ (identity.baseline or author.last_checked or '未确认')[:10] }} · {{ author.photo_count }} 张图片 · {{ author.video_count }} 个视频</p>
 <p class="muted">{{ folder or '归档目录当前不可用' }}</p>
 {% if author.tags or author.author_type %}<p class="muted">旧版类型 {{ author.author_type or '未设置' }} · 旧版标签 {{ author.tags or '未设置' }}</p>{% endif %}
 <div class="row"><button data-action="/api/library/open/{{ author.id|urlencode }}">打开文件夹</button>

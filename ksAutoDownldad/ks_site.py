@@ -81,6 +81,7 @@ def session(port=9222, log=print, headless=False):
                     if legacy.is_port_open(port):
                         break
                     pause(0.25)
+            log(f"正在连接 Chrome 调试端口 {port}")
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=10000)
             context = browser.contexts[0] if browser.contexts else browser.new_context()
         else:
@@ -140,10 +141,18 @@ class Site:
         if route == "public" and missing_profile and data.get("result") == 22 and data.get("list") == []:
             raise Missing("主页只显示空档案，且作品接口返回主页不可用（22）")
         if data.get("result") != 1 or not isinstance(data.get("list"), list):
-            raise SiteError(f"{route} 接口未返回有效列表（{data.get('result') or (result.get('http') if isinstance(result, dict) else None)}）")
+            label = "喜欢列表" if route == "liked" else f"{author_id} 的作品列表"
+            code = data.get("result")
+            if code is not None:
+                raise SiteError(f"{label}接口未返回有效列表（result={code}）")
+            status = result.get("http") if isinstance(result, dict) else None
+            if status is not None:
+                raise SiteError(f"{label}请求失败（HTTP {status}）")
+            raise SiteError(f"{label}接口未返回有效列表")
         return data
 
     def profile(self, profile_id):
+        self.log(f"正在打开博主主页 {profile_id}")
         response = self.navigate(f"/profile/{profile_id}")
         body = self.page.locator("body").inner_text(timeout=10000)
         if (response and response.status == 404) or any(
@@ -154,6 +163,7 @@ class Site:
         if check_login_status(self.page):
             raise SiteError("快手登录已失效或主页未加载")
         empty_shell = re.search(r"(?m)^0\s*粉丝\s*0\s*关注\s*0\s*作品(?:\s|$)", body) and "没有作品" in body
+        self.log(f"{profile_id} · 正在读取作品列表第 1 页")
         data = self.public_page("public", profile_id, missing_profile=bool(empty_shell))
         name = next((item.get("author", {}).get("name") for item in data["list"]
                      if (item.get("author") or {}).get("name")), "")
@@ -164,6 +174,7 @@ class Site:
         return name, data
 
     def search(self, numeric, known_name=""):
+        self.log(f"正在搜索数字 ID {numeric} 对应的主页")
         self.navigate("/search?" + urlencode({"keyword": numeric}), delay=3000)
         if check_login_status(self.page):
             raise SiteError("快手登录已失效或搜索未加载")
@@ -199,24 +210,39 @@ class Site:
         raise SiteError("搜索页面没有给出可确认的结果")
 
     def pages(self, route, author_id, first=None):
+        label = "喜欢列表" if route == "liked" else f"{author_id} · 作品列表"
         cursor = ""
         visited = set()
+        total = 0
         page_number = 0
         while True:
-            data = first if page_number == 0 and first is not None else self.public_page(route, author_id, cursor)
             page_number += 1
+            if page_number == 1 and first is not None:
+                data = first
+            else:
+                self.log(f"{label} · 正在读取第 {page_number} 页")
+                try:
+                    data = self.public_page(route, author_id, cursor)
+                except Stopped:
+                    raise
+                except SiteError as exc:
+                    raise SiteError(f"{label}第 {page_number} 页读取失败 · {exc}") from exc
+            total += len(data["list"])
+            self.log(f"{label} · 第 {page_number} 页返回 {len(data['list'])} 条，累计读取 {total} 条")
             yield data["list"]
             cursor = data.get("pcursor")
             if cursor == "no_more" or (not cursor and data.get("hasMore") is not True):
+                self.log(f"{label} · 已读到末页，共 {page_number} 页")
                 return
             if not cursor or cursor in visited or not data["list"]:
-                raise SiteError(f"{route} 第 {page_number} 页的游标无效，检查范围未完整覆盖")
+                raise SiteError(f"{label}第 {page_number} 页的游标无效，检查范围未完整覆盖")
             visited.add(cursor)
             prefix = "delay_liked" if route == "liked" else "delay_page"
             lower = float(legacy.get_config(prefix + "_min", "3"))
             upper = float(legacy.get_config(prefix + "_max", "6"))
-            self.log(f"{'喜欢列表' if route == 'liked' else author_id} 已读取第 {page_number} 页")
-            pause(random.uniform(lower, upper))
+            wait = random.uniform(lower, upper)
+            self.log(f"{label} · 等待 {wait:.1f} 秒后读取第 {page_number + 1} 页")
+            pause(wait)
 
 
 def resolve(site, input_id, *, force=False, chosen=None, anchor=None, folder=None, use_folder=False):

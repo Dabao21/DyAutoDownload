@@ -15,8 +15,6 @@ from pathlib import Path
 from threading import BoundedSemaphore
 
 from flask import Response, abort, jsonify, redirect, render_template, request, send_file, url_for
-from imageio_ffmpeg import get_ffmpeg_exe
-from PIL import Image, ImageOps
 
 import ks_manager as legacy
 import ks_tasks as tasks
@@ -125,6 +123,8 @@ def thumbnail(path, modified, size):
     # File timestamps and sizes keep cached previews in sync with replaced media.
     with THUMBNAIL_WORKERS:
         if path.suffix.lower() in legacy.VIDEO_EXTS:
+            from imageio_ffmpeg import get_ffmpeg_exe
+
             frame = subprocess.run(
                 [get_ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-threads", "1",
                  "-i", str(path), "-map", "0:v:0", "-an", "-frames:v", "1",
@@ -137,13 +137,18 @@ def thumbnail(path, modified, size):
             if not frame:
                 raise ValueError("没有可用的视频画面")
             return frame
-        with Image.open(path) as source:
-            source.draft("RGB", (THUMBNAIL_SIZE * 2, THUMBNAIL_SIZE * 2))
-            image = ImageOps.exif_transpose(source)
-            image.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
-            with BytesIO() as output:
-                image.convert("RGB").save(output, "JPEG", quality=76)
-                return output.getvalue()
+        from PIL import Image, ImageOps
+
+        try:
+            with Image.open(path) as source:
+                source.draft("RGB", (THUMBNAIL_SIZE * 2, THUMBNAIL_SIZE * 2))
+                image = ImageOps.exif_transpose(source)
+                image.thumbnail((THUMBNAIL_SIZE, THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
+                with BytesIO() as output:
+                    image.convert("RGB").save(output, "JPEG", quality=76)
+                    return output.getvalue()
+        except Image.DecompressionBombError as exc:
+            raise ValueError("图片尺寸超出缩略图处理范围") from exc
 
 
 def job_link(task_id):
@@ -333,7 +338,9 @@ def register(app):
                 response.set_etag(etag)
                 return response
             jpeg = thumbnail(path, info.st_mtime_ns, info.st_size)
-        except (OSError, ValueError, RuntimeError, Image.DecompressionBombError, subprocess.SubprocessError):
+        except ImportError:
+            return jsonify(error="缩略图依赖未安装，请在项目目录运行 python -m pip install -r requirements.txt"), 503
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             abort(404)
         return send_file(BytesIO(jpeg), mimetype="image/jpeg", etag=etag)
 

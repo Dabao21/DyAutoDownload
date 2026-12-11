@@ -7,7 +7,7 @@ import re
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -52,7 +52,8 @@ def check_pause():
 
 def log(message):
     print(message, flush=True)
-    PROGRESS["log"] = (PROGRESS["log"] + message + "\n")[-30000:]
+    history = PROGRESS["log"] + message + "\n"
+    PROGRESS["log"] = history[-30000:].partition("\n")[2] if len(history) > 30000 else history
     PROGRESS["message"] = message
 
 
@@ -125,10 +126,12 @@ def next_tracking_check(baseline, days):
 
 def liked_entries(site, params, task_id):
     profile = params["my_id"]
-    site.navigate(f"/profile/{profile}")
     position = accepted = 0
     seen = set()
     first_n = params.get("first_n", False)
+    scope = f"前 {params['end']} 位符合条件的博主" if first_n else f"点赞位次 {params['start']}–{params['end']}"
+    log(f"正在打开喜欢列表 {profile} · 本轮范围 {scope}")
+    site.navigate(f"/profile/{profile}")
     for items in site.pages("liked", profile):
         for item in items:
             check_stop()
@@ -153,8 +156,13 @@ def liked_entries(site, params, task_id):
             completed = yield entry
             if completed:
                 accepted += 1
+                if first_n:
+                    log(f"喜欢列表 · 已计入 {accepted}/{params['end']} 位博主，当前点赞位次 {position}")
             if first_n and accepted >= params["end"]:
                 return
+        if not first_n and position >= params["end"]:
+            log(f"喜欢列表 · 已读到本轮终点，第 {position} 条点赞作品")
+            return
     if first_n and accepted < params["end"]:
         log(f"喜欢列表已读完，找到 {accepted} 位符合条件的博主，目标 {params['end']} 位")
 
@@ -190,6 +198,10 @@ def scan(site, profile, first, since="", targets=None, on_page=None):
                     discovered.append((work_id, published))
             if on_page and discovered:
                 on_page(discovered)
+            if targets is None:
+                log(f"{profile} · 本页符合范围 {len(discovered)} 条，累计 {len(found)} 条")
+            else:
+                log(f"{profile} · 已找到 {len(found)}/{len(targets)} 条待续传作品")
             if targets is not None and targets <= found.keys():
                 break
     except Exception as exc:
@@ -288,7 +300,7 @@ def download_one(entry):
     work_id, slot, path, url = entry
     headers = {"Referer": "https://live.kuaishou.com/", "Accept-Encoding": "identity"}
     error = ""
-    for attempt in range(3):
+    for _ in range(3):
         temp = None
         try:
             check_pause()
@@ -324,9 +336,11 @@ def download_one(entry):
         finally:
             if temp:
                 temp.unlink(missing_ok=True)
+    error = error or "下载中断"
     with db() as conn:
         conn.execute("UPDATE ks_media SET state='pending',error=? WHERE work_id=? AND slot=?",
-                     (error or "下载中断", work_id, slot))
+                     (error, work_id, slot))
+    return error
 
 
 def update_counts(conn, author_id, folder):
@@ -369,8 +383,9 @@ def process(site, task_id, entry, params, kind, processed):
         _, _, identity, author = identities(conn, anchor)
     since = params.get("since")
     if since is None:
-        since = (identity.get("baseline") or "")[:10] or None
-        if since is None and not (author.get("folder_path") or author.get("downloaded_count") or author.get("last_checked")):
+        checked = identity.get("baseline") or author.get("last_checked")
+        since = checked[:10] if checked else None
+        if since is None and not (author.get("folder_path") or author.get("downloaded_count")):
             since = ""
     if kind == "likes" and params.get("favorite"):
         legacy.set_favorite(anchor)
@@ -383,6 +398,7 @@ def process(site, task_id, entry, params, kind, processed):
                    author_id=anchor, name=name, folder=author.get("folder_path"), since=since)
             return True
         result(task_id, input_id, "running", author_id=anchor, name=name, since=since)
+        log(f"{input_id} · 开始预览，作品起始日期 {since or '不限'}")
         found, complete, error = scan(site, profile, first, since)
         if not complete:
             result(task_id, input_id, "interrupted", f"预览中断，已发现 {len(found)} 条 · {error}",
@@ -399,10 +415,14 @@ def process(site, task_id, entry, params, kind, processed):
         result(task_id, input_id, "no_updates", "没有待续传作品", author_id=anchor)
         return True
     if since is None and targets is None:
-        result(task_id, input_id, "baseline", "请选择增量起点。旧检查时间 " + (author.get("last_checked") or "无"),
+        result(task_id, input_id, "baseline", "该博主已有归档，但没有历史检查日期。请选择增量起点。",
                author_id=anchor, name=name, folder=author.get("folder_path"))
         return True
     result(task_id, input_id, "running", author_id=anchor, name=name, since=since)
+    if targets is None:
+        log(f"{input_id} · 开始检查作品，起始日期 {since or '不限'}")
+    else:
+        log(f"{input_id} · 开始查找 {len(targets)} 条待续传作品")
     stamp = now()
     def persist_discovery(discovered):
         with db() as conn:
@@ -425,6 +445,7 @@ def process(site, task_id, entry, params, kind, processed):
         raise SiteError(f"已登记的目录目前不可用：{folder}")
     folder.mkdir(parents=True, exist_ok=True)
     register(input_id, anchor, profile, name, str(folder))
+    log(f"{input_id} · 正在核对本地文件并生成下载清单")
     queued, target_count = plan(task_id, input_id, anchor, folder, found)
     if targets is not None:
         log(f"{input_id} · 续传目标 {len(targets)} 条，重新找到 {len(found)} 条，刷新 {len(queued)} 个媒体地址")
@@ -460,10 +481,19 @@ def process(site, task_id, entry, params, kind, processed):
     if queued and not legacy.is_task_stopped():
         log(f"{input_id} · 开始下载 {len(queued)} 个媒体文件")
         # The media URLs are direct CDN URLs. The browser login remains scoped to Kuaishou.
+        failures = 0
+        last_update = time.monotonic()
         with ThreadPoolExecutor(max_workers=params.get("workers", 4)) as pool:
-            for index, _ in enumerate(pool.map(download_one, queued), 1):
-                if index == len(queued) or index % 20 == 0:
-                    log(f"{input_id} · 已处理 {index}/{len(queued)} 个媒体文件")
+            downloads = {pool.submit(download_one, item): item for item in queued}
+            for index, future in enumerate(as_completed(downloads), 1):
+                media_error = future.result()
+                if media_error:
+                    failures += 1
+                    work_id, slot, _, _ = downloads[future]
+                    log(f"{input_id} · 作品 {work_id} 的 {slot} 待续传 · {media_error}")
+                if index == 1 or index == len(queued) or index % 5 == 0 or time.monotonic() - last_update >= 1:
+                    log(f"{input_id} · 媒体处理 {index}/{len(queued)}，成功 {index - failures}，未完成 {failures}")
+                    last_update = time.monotonic()
     with db() as conn:
         work_rows = conn.execute("""SELECT work_id,published FROM ks_task_work
             WHERE task_id=? AND input_id=? AND state='pending'""", (task_id, input_id)).fetchall()
@@ -528,10 +558,13 @@ def run(task_id, kind, params):
                 seen.add(anchor)
                 ready.append(entry)
         if ready or kind == "likes":
+            if kind != "likes":
+                log(f"本轮有 {len(ready)} 位博主待处理")
             with session(params.get("port", 9222), log, params.get("headless", False)) as (site, _):
                 iterator = liked_entries(site, params, task_id) if kind == "likes" else iter(ready)
                 value = None
                 processed = set()
+                attempts = 0
                 while True:
                     try:
                         entry = iterator.send(value) if kind == "likes" else next(iterator)
@@ -539,11 +572,18 @@ def run(task_id, kind, params):
                         break
                     check_pause()
                     input_id = entry["id"]
+                    attempts += 1
+                    progress = (f"喜欢列表第 {entry['position']} 条" if kind == "likes"
+                                else f"博主 {attempts}/{len(ready)}")
+                    author_label = f"{entry['name']}（{input_id}）" if entry.get("name") else input_id
                     value = False
                     try:
                         if processed and (kind != "likes" or params.get("download")):
-                            pause(random.uniform(float(legacy.get_config("delay_author_min", "8")),
-                                                 float(legacy.get_config("delay_author_max", "15"))))
+                            wait = random.uniform(float(legacy.get_config("delay_author_min", "8")),
+                                                  float(legacy.get_config("delay_author_max", "15")))
+                            log(f"博主间等待 {wait:.1f} 秒后处理 {author_label}")
+                            pause(wait)
+                        log(f"{progress} · 开始处理 {author_label}")
                         result(task_id, input_id, "running")
                         value = process(site, task_id, entry, params, kind, processed)
                     except Ambiguous as exc:
@@ -583,8 +623,9 @@ def run(task_id, kind, params):
                     state = "failed"
                 else:
                     state = "partial"
-                conn.execute("UPDATE ks_task SET state=?,ended_at=?,error=? WHERE id=?", (state, now(), fatal, task_id))
-            log(f"任务 #{task_id} · {DETAILS[state]}")
+                log(f"任务 #{task_id} · {DETAILS[state]}")
+                conn.execute("UPDATE ks_task SET state=?,ended_at=?,error=?,log=? WHERE id=?",
+                             (state, now(), fatal, PROGRESS["log"], task_id))
             cleanup()
         finally:
             LOCK.release()
