@@ -82,9 +82,10 @@ def launch(kind, params):
 
 def begin(task_id, entry):
     with db() as conn:
-        conn.execute("""INSERT OR IGNORE INTO ks_task_author(task_id,input_id,state,name,folder,position)
-                     VALUES (?,?,'waiting',?,?,?)""",
-                     (task_id, entry["id"], entry.get("name"), entry.get("folder"), entry.get("position")))
+        conn.execute("""INSERT OR IGNORE INTO ks_task_author(task_id,input_id,state,name,folder,position,author_id)
+                     VALUES (?,?,'waiting',?,?,?,?)""",
+                     (task_id, entry["id"], entry.get("name"), entry.get("folder"), entry.get("position"),
+                      entry.get("anchor")))
 
 
 def result(task_id, input_id, state, message=None, **values):
@@ -124,6 +125,15 @@ def next_tracking_check(baseline, days):
         return None
 
 
+def record_scan_start(task_id, input_id, author_id):
+    stamp = now()
+    with db() as conn:
+        conn.execute("UPDATE ks_task_author SET scan_started_at=? WHERE task_id=? AND input_id=?",
+                     (stamp, task_id, input_id))
+        conn.execute("UPDATE ks_identity SET last_scan_started_at=? WHERE author_id=?", (stamp, author_id))
+    return stamp
+
+
 def liked_entries(site, params, task_id):
     profile = params["my_id"]
     position = accepted = 0
@@ -149,7 +159,7 @@ def liked_entries(site, params, task_id):
                 continue
             seen.add(anchor)
             entry = {"id": input_id, "name": author.get("name", ""), "position": position}
-            begin(task_id, entry)
+            begin(task_id, {**entry, "anchor": anchor})
             if reason:
                 result(task_id, input_id, "skipped", reason, author_id=anchor)
                 continue
@@ -370,6 +380,7 @@ def process(site, task_id, entry, params, kind, processed):
     anchor, profile, name, first = resolve(
         site, input_id, force=entry.get("force", False), chosen=entry.get("chosen"),
         anchor=entry.get("anchor"), folder=entry.get("folder"), use_folder=entry.get("use_folder", False))
+    result(task_id, input_id, "running", author_id=anchor, profile_id=profile, name=name)
     if anchor in processed:
         result(task_id, input_id, "skipped", "任务已处理同一博主", author_id=anchor)
         return False
@@ -399,6 +410,7 @@ def process(site, task_id, entry, params, kind, processed):
             return True
         result(task_id, input_id, "running", author_id=anchor, name=name, since=since)
         log(f"{input_id} · 开始预览，作品起始日期 {since or '不限'}")
+        record_scan_start(task_id, input_id, anchor)
         found, complete, error = scan(site, profile, first, since)
         if not complete:
             result(task_id, input_id, "interrupted", f"预览中断，已发现 {len(found)} 条 · {error}",
@@ -423,13 +435,13 @@ def process(site, task_id, entry, params, kind, processed):
         log(f"{input_id} · 开始检查作品，起始日期 {since or '不限'}")
     else:
         log(f"{input_id} · 开始查找 {len(targets)} 条待续传作品")
-    stamp = now()
     def persist_discovery(discovered):
         with db() as conn:
             conn.executemany("""INSERT OR IGNORE INTO ks_task_work(task_id,input_id,work_id,published,state)
                              VALUES (?,?,?,?,'review')""",
                              [(task_id, input_id, work_id, published) for work_id, published in discovered])
 
+    record_scan_start(task_id, input_id, anchor)
     found, complete, error = scan(site, profile, first, since or "", targets, persist_discovery)
     log(f"{input_id} · 时间范围内找到 {len(found)} 条作品" + (f" · {error}" if error else ""))
     threshold = int(legacy.get_config("works_confirm_threshold", "400"))
@@ -462,9 +474,10 @@ def process(site, task_id, entry, params, kind, processed):
         with db() as conn:
             unknown = any(not value[0] for value in found.values())
             if complete:
+                checked_at = now()
                 # Delaying the checkpoint until discovery is durable keeps pending works recoverable.
                 conn.execute("""UPDATE ks_identity SET baseline=MAX(COALESCE(baseline,''),?)
-                             WHERE author_id=?""", (stamp, anchor))
+                             WHERE author_id=?""", (checked_at, anchor))
                 if entry.get("approval_task"):
                     conn.execute("""UPDATE ks_task_author SET state='approved',message=?
                                  WHERE task_id=? AND input_id=? AND state='approval'""",
@@ -472,7 +485,7 @@ def process(site, task_id, entry, params, kind, processed):
                     reconcile(conn, {entry["approval_task"]})
                 conn.execute("""UPDATE authors SET last_checked=?,works_count=?,need_confirm=EXISTS
                              (SELECT 1 FROM ks_task_author WHERE author_id=? AND state='approval')
-                             WHERE id=?""", (stamp, len(found), anchor, anchor))
+                             WHERE id=?""", (checked_at, len(found), anchor, anchor))
             if unknown:
                 log(f"{input_id} · 日期未知的作品也纳入本轮检查")
     with db() as conn:
@@ -533,15 +546,17 @@ def run(task_id, kind, params):
         for entry in entries:
             if kind == "tracking":
                 with db() as conn:
-                    anchor, _, identity, _ = identities(conn, entry["id"])
-                if identity.get("profile_id"):
-                    entry = {**entry, "id": identity["profile_id"], "anchor": anchor}
-            begin(task_id, entry)
+                    anchor, _, identity, author = identities(conn, entry["id"])
+                entry = {**entry, "id": identity.get("profile_id") or entry["id"], "anchor": anchor}
+            else:
+                with db() as conn:
+                    anchor, _, _, author = identities(conn, entry.get("anchor", entry["id"]))
+            begin(task_id, {**entry, "anchor": anchor, "name": entry.get("name") or author.get("name")})
             if kind == "tracking":
                 if identity.get("tracking") != "track":
                     result(task_id, entry["id"], "skipped", "已退出追更名单", author_id=anchor)
                     continue
-                due = next_tracking_check(identity.get("baseline"), tracking_days)
+                due = next_tracking_check(identity.get("baseline") or author.get("last_checked"), tracking_days)
                 if due and started < due:
                     result(task_id, entry["id"], "not_due",
                            f"下次可检查 {due:%Y-%m-%d %H:%M:%S}", author_id=anchor)

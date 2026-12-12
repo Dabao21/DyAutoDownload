@@ -18,10 +18,18 @@ from flask import Response, abort, jsonify, redirect, render_template, request, 
 
 import ks_manager as legacy
 import ks_tasks as tasks
-from ks_library import archive_paths, archive_root, db, excluded, folder_candidates, get, identities, merge_archives, parse_id, unavailable
+from ks_library import (archive_paths, archive_root, db, excluded, folder_candidates, get, identities,
+                        is_numeric, merge_archives, parse_id, unavailable)
 
 PAGE_SIZE = 50
 LIBRARY_ORDER = " ORDER BY a.favorite DESC,a.downloaded_count DESC,a.id"
+CREATED = "CASE WHEN NULLIF(a.created_at,'') IS NOT NULL AND a.created_at=a.first_seen THEN NULL ELSE NULLIF(a.first_seen,'') END"
+CHECKED = "COALESCE(NULLIF(i.baseline,''),NULLIF(a.last_checked,''))"
+LAST_SCAN = "NULLIF(i.last_scan_started_at,'')"
+LIBRARY_SORTS = {
+    "created_desc": (CREATED, "DESC"), "created_asc": (CREATED, "ASC"),
+    "scan_desc": (LAST_SCAN, "DESC"), "scan_asc": (LAST_SCAN, "ASC"),
+}
 THUMBNAIL_SIZE = 256
 THUMBNAIL_WORKERS = BoundedSemaphore(2)
 
@@ -46,6 +54,21 @@ def tracking_filter(args):
         clauses.append("EXISTS(SELECT 1 FROM ks_author_collection c WHERE c.author_id=a.id AND c.name=?)")
         parameters.append(args["collection"])
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), parameters
+
+
+def library_order(args):
+    order = LIBRARY_SORTS.get(args.get("sort"))
+    if order is None:
+        return LIBRARY_ORDER
+    column, direction = order
+    return f" ORDER BY {column} IS NULL,julianday({column}) {direction},a.id"
+
+
+def tracking_schedule(checked, days):
+    due = tasks.next_tracking_check(checked, days)
+    if due is None:
+        return "尚无检查日期 · 本轮可检查"
+    return f"追更基准 {checked.replace('T', ' ')} · 下次可检查 {due:%Y-%m-%d %H:%M:%S}"
 
 
 def catalogue(conn):
@@ -85,10 +108,66 @@ def since_param(data):
 def folder_for(author_id):
     with db() as conn:
         author = get(conn, "SELECT folder_path FROM authors WHERE id=?", (author_id,))
-    path = Path(author["folder_path"]) if author.get("folder_path") else None
-    if not path or not path.is_absolute() or not path.is_dir():
-        return None
-    return path.resolve()
+    return online_folder(author.get("folder_path"))
+
+
+def online_folder(value):
+    path = Path(value) if value else None
+    return path if path and path.is_absolute() and path.is_dir() else None
+
+
+def open_folder(folder):
+    if not folder:
+        raise ValueError("归档目录未登记或当前离线")
+    try:
+        if os.name == "nt":
+            os.startfile(str(folder))
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
+    except OSError as exc:
+        raise ValueError(f"打开目录失败：{exc}") from exc
+    return jsonify(ok=True)
+
+
+def task_author_rows(conn, task_id, *, details):
+    rows = [dict(row) for row in conn.execute("""
+        SELECT r.*,a.folder_path,i.profile_id AS current_profile,
+               (SELECT group_concat(al.id, ', ') FROM ks_alias al
+                WHERE al.author_id=a.id AND al.kind='numeric') AS original_ids,
+               (SELECT COUNT(*) FROM ks_task_work w
+                WHERE w.task_id=r.task_id AND w.input_id=r.input_id AND w.state='pending') AS pending
+        FROM ks_task_author r
+        LEFT JOIN ks_alias input ON input.id=r.input_id
+        LEFT JOIN authors a ON a.id=COALESCE(r.author_id,input.author_id,r.input_id)
+        LEFT JOIN ks_identity i ON i.author_id=a.id
+        WHERE r.task_id=? ORDER BY COALESCE(r.position,r.rowid)
+    """, (task_id,))]
+    for row in rows:
+        row["folder"] = row["folder"] or row["folder_path"]
+        if is_numeric(row["input_id"]):
+            originals = (row["original_ids"] or "").split(", ")
+            row["original_ids"] = ", ".join(sorted({*filter(None, originals), row["input_id"]}))
+        if row["profile_id"] == row["current_profile"]:
+            row["current_profile"] = None
+        if not details:
+            continue
+        row["works"] = [dict(work) for work in conn.execute("""
+            SELECT w.*, (SELECT group_concat(slot || ' · ' || COALESCE(error,'待下载'), ' / ')
+            FROM ks_media m WHERE m.work_id=w.work_id AND m.state='pending') media_errors
+            FROM ks_task_work w WHERE task_id=? AND input_id=? ORDER BY state='pending' DESC, work_id
+        """, (task_id, row["input_id"]))]
+        row["candidates"] = json.loads(row["candidates"] or "[]")
+        for candidate in row["candidates"]:
+            if candidate.get("owner"):
+                candidate["archives"] = []
+                for aid in (candidate["anchor"], candidate["owner"]):
+                    author = get(conn, "SELECT * FROM authors WHERE id=?", (aid,))
+                    if author:
+                        author["paths"] = archive_paths(conn, aid)
+                        author["work_count"] = conn.execute(
+                            "SELECT COUNT(*) FROM works WHERE author_id=?", (aid,)).fetchone()[0]
+                        candidate["archives"].append(author)
+    return rows
 
 
 def online_archives(author_id):
@@ -176,8 +255,8 @@ def tracking_batch(data):
 
     # For a page batch, apply pagination exactly as the library does before applying tracking eligibility.
     where, args = tracking_filter(filters if not selected and scope == "page" else {**filters, "tracking": "track"})
-    query = """SELECT a.id,i.profile_id,i.baseline,i.tracking
-               FROM authors a LEFT JOIN ks_identity i ON i.author_id=a.id""" + where + LIBRARY_ORDER
+    query = f"""SELECT a.id,i.profile_id,{CHECKED} AS checked,i.tracking
+               FROM authors a LEFT JOIN ks_identity i ON i.author_id=a.id""" + where + library_order(filters)
     if not selected and scope == "page":
         page = config_int(data, "page", 1, 1, 1000000)
         query += " LIMIT ? OFFSET ?"
@@ -196,7 +275,7 @@ def tracking_batch(data):
         for row in rows:
             if row["tracking"] != "track":
                 continue
-            next_check = tasks.next_tracking_check(row["baseline"], days)
+            next_check = tasks.next_tracking_check(row["checked"], days)
             if (next_check and now < next_check) or unavailable(conn, row["id"], row["profile_id"]):
                 continue
             due.append((next_check or datetime.min, row["id"]))
@@ -217,14 +296,16 @@ def register(app):
         tracking_days = int(legacy.get_config("tracking_update_days", "7"))
         with db() as conn:
             count = conn.execute("SELECT COUNT(*)" + join + where, args).fetchone()[0]
-            rows = [dict(row) for row in conn.execute("""
-                SELECT a.*, i.profile_id,i.baseline, COALESCE(i.tracking,'undecided') tracking
-            """ + join + where + LIBRARY_ORDER + " LIMIT ? OFFSET ?", (*args, PAGE_SIZE, (page - 1) * PAGE_SIZE))]
+            rows = [dict(row) for row in conn.execute(f"""
+                SELECT a.*,i.profile_id,i.last_scan_started_at,COALESCE(i.tracking,'undecided') tracking,
+                       {CHECKED} AS checked,{CREATED} AS library_added_at,{LAST_SCAN} AS last_scan
+            """ + join + where + library_order(request.args) + " LIMIT ? OFFSET ?", (*args, PAGE_SIZE, (page - 1) * PAGE_SIZE))]
             for row in rows:
                 aid = row["id"]
-                row["next_tracking_check"] = tasks.next_tracking_check(row["baseline"], tracking_days)
+                row["tracking_schedule"] = tracking_schedule(row["checked"], tracking_days)
                 row["excluded"] = excluded(conn, aid, aid)
                 row["aliases"] = [dict(r) for r in conn.execute("SELECT id,kind FROM ks_alias WHERE author_id=? ORDER BY kind,id", (aid,))]
+                row["original_ids"] = ", ".join(alias["id"] for alias in row["aliases"] if alias["kind"] == "numeric")
                 row["categories"] = {r[0]: r[1] for r in conn.execute("SELECT name,stars FROM ks_author_category WHERE author_id=?", (aid,))}
                 row["collections"] = {r[0] for r in conn.execute("SELECT name FROM ks_author_collection WHERE author_id=?", (aid,))}
                 row["reviews"] = {r[0]: {"stars": r[1], "note": r[2]} for r in conn.execute(
@@ -261,6 +342,10 @@ def register(app):
                     raise ValueError("追更状态无效")
                 conn.execute("INSERT INTO ks_identity(author_id,tracking) VALUES (?,?) "
                              "ON CONFLICT(author_id) DO UPDATE SET tracking=excluded.tracking", (author_id, state))
+                checked = get(conn, f"""SELECT {CHECKED} AS checked FROM authors a
+                              JOIN ks_identity i ON i.author_id=a.id WHERE a.id=?""", (author_id,))["checked"]
+                tracking_days = int(legacy.get_config("tracking_update_days", "7"))
+                return jsonify(ok=True, tracking=state, schedule=tracking_schedule(checked, tracking_days))
             elif action == "favorite":
                 conn.execute("UPDATE authors SET favorite=1-COALESCE(favorite,0) WHERE id=?", (author_id,))
             elif action in {"category", "collection", "rating"}:
@@ -346,14 +431,7 @@ def register(app):
 
     @app.post("/api/library/open/<author_id>")
     def ks_open_folder(author_id):
-        folder = folder_for(author_id)
-        if not folder:
-            raise ValueError("归档目录未登记或当前离线")
-        if os.name == "nt":
-            os.startfile(str(folder))
-        else:
-            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(folder)])
-        return jsonify(ok=True)
+        return open_folder(folder_for(author_id))
 
     @app.get("/creator/<author_id>")
     def ks_creator(author_id):
@@ -484,27 +562,31 @@ def register(app):
             job = get(conn, "SELECT * FROM ks_task WHERE id=?", (task_id,))
             if not job:
                 abort(404)
-            rows = [dict(r) for r in conn.execute("SELECT * FROM ks_task_author WHERE task_id=? ORDER BY COALESCE(position,rowid)", (task_id,))]
-            for row in rows:
-                row["works"] = [dict(w) for w in conn.execute("""
-                    SELECT w.*, (SELECT group_concat(slot || ' · ' || COALESCE(error,'待下载'), ' / ')
-                    FROM ks_media m WHERE m.work_id=w.work_id AND m.state='pending') media_errors
-                    FROM ks_task_work w WHERE task_id=? AND input_id=? ORDER BY state='pending' DESC, work_id
-                """, (task_id, row["input_id"]))]
-                row["pending"] = sum(w["state"] == "pending" for w in row["works"])
-                row["candidates"] = json.loads(row["candidates"] or "[]")
-                for candidate in row["candidates"]:
-                    if candidate.get("owner"):
-                        candidate["archives"] = []
-                        for aid in (candidate["anchor"], candidate["owner"]):
-                            author = get(conn, "SELECT * FROM authors WHERE id=?", (aid,))
-                            if author:
-                                author["paths"] = archive_paths(conn, aid)
-                                author["work_count"] = conn.execute(
-                                    "SELECT COUNT(*) FROM works WHERE author_id=?", (aid,)).fetchone()[0]
-                                candidate["archives"].append(author)
+            rows = task_author_rows(conn, task_id, details=job["state"] != "running")
         can_restart = job["kind"] != "tracking" or bool(json.loads(job["params"]).get("tracking_scope"))
         return render_template("ks_task.html", job=job, rows=rows, states=tasks.DETAILS, can_restart=can_restart)
+
+    @app.get("/api/library/tasks/<int:task_id>/authors")
+    def ks_task_authors(task_id):
+        with db() as conn:
+            if not get(conn, "SELECT id FROM ks_task WHERE id=?", (task_id,)):
+                abort(404)
+            rows = task_author_rows(conn, task_id, details=False)
+        return render_template("ks_task_rows.html", job={"id": task_id, "state": "running"},
+                               rows=rows, states=tasks.DETAILS)
+
+    @app.post("/api/library/tasks/<int:task_id>/open/<input_id>")
+    def ks_task_open_folder(task_id, input_id):
+        with db() as conn:
+            row = get(conn, """
+                SELECT r.folder,a.folder_path FROM ks_task_author r
+                LEFT JOIN ks_alias input ON input.id=r.input_id
+                LEFT JOIN authors a ON a.id=COALESCE(r.author_id,input.author_id,r.input_id)
+                WHERE r.task_id=? AND r.input_id=?
+            """, (task_id, input_id))
+        if not row:
+            abort(404)
+        return open_folder(online_folder(row["folder"] or row["folder_path"]))
 
     @app.get("/api/library/status")
     def ks_status():
@@ -537,6 +619,28 @@ def register(app):
             if task["kind"] == "tracking" and not params.get("tracking_scope"):
                 raise ValueError("请从博主列表重新选择追更范围和数量")
             return job_link(tasks.launch(task["kind"], params))
+        if action == "download_registered":
+            if task["kind"] != "likes":
+                raise ValueError("只有喜欢列表登记任务可以执行这项操作")
+            with db() as conn:
+                registered = conn.execute("""
+                    SELECT input_id,author_id,name
+                    FROM ks_task_author
+                    WHERE task_id=? AND state='registered' AND COALESCE(author_id,'')<>''
+                    ORDER BY COALESCE(position,rowid)
+                """, (task_id,)).fetchall()
+            if not registered:
+                raise ValueError("这个任务没有可下载的已登记博主")
+            entries = [{"id": row["input_id"], "anchor": row["author_id"],
+                        "name": row["name"] or ""} for row in registered]
+            download_params = {
+                "port": params.get("port", 9222),
+                "workers": params.get("workers", 4),
+                "since": None,
+                "preview": False,
+                "entries": entries,
+            }
+            return job_link(tasks.launch("recall", download_params))
         if not row:
             abort(404)
         aid = row["author_id"] or row["input_id"]

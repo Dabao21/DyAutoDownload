@@ -740,9 +740,10 @@ def scan_and_import(base_dir):
                 except OSError:
                     pass
 
-        # 文件夹修改时间作为创建时间
+        # 目录修改时间仅作为归档目录时间，博主收录时间单独记录。
         mtime = os.path.getmtime(root)
         created_at = datetime.fromtimestamp(mtime).isoformat()
+        first_seen = datetime.now().isoformat()
 
         results.append({
             'author_id': author_id,
@@ -753,6 +754,7 @@ def scan_and_import(base_dir):
             'folder_size': folder_size,
             'folder_path': root,
             'created_at': created_at,
+            'first_seen': first_seen,
         })
 
     # 写入数据库
@@ -783,7 +785,7 @@ def scan_and_import(base_dir):
                         (id, name, first_seen, created_at, photo_count, video_count,
                          downloaded_count, folder_size, folder_path)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                      (r['author_id'], r['name'], r['created_at'], r['created_at'],
+                      (r['author_id'], r['name'], r['first_seen'], r['created_at'],
                        r['photo_count'], r['video_count'], r['total_count'],
                        r['folder_size'], r['folder_path']))
             imported += 1

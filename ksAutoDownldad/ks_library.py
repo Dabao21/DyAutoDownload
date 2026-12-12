@@ -18,7 +18,7 @@ CREATE INDEX IF NOT EXISTS ks_alias_author ON ks_alias(author_id);
 CREATE INDEX IF NOT EXISTS ks_works_author ON works(author_id);
 CREATE TABLE IF NOT EXISTS ks_identity (
     author_id TEXT PRIMARY KEY, profile_id TEXT, verified_at TEXT,
-    baseline TEXT, tracking TEXT NOT NULL DEFAULT 'undecided'
+    baseline TEXT, tracking TEXT NOT NULL DEFAULT 'undecided', last_scan_started_at TEXT
 );
 CREATE TABLE IF NOT EXISTS ks_archive (
     author_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(author_id,path)
@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS ks_task_author (
     task_id INTEGER NOT NULL, input_id TEXT NOT NULL, author_id TEXT,
     name TEXT, folder TEXT, since TEXT, state TEXT NOT NULL, message TEXT,
     position INTEGER, found INTEGER DEFAULT 0, completed INTEGER DEFAULT 0,
-    target INTEGER DEFAULT 0, candidates TEXT,
+    target INTEGER DEFAULT 0, candidates TEXT, profile_id TEXT, scan_started_at TEXT,
     PRIMARY KEY(task_id,input_id)
 );
 CREATE TABLE IF NOT EXISTS ks_task_work (
@@ -90,8 +90,15 @@ def init(recover=False):
     legacy.init_db()
     with db() as conn:
         conn.executescript(SCHEMA)
-        if "log" not in {column[1] for column in conn.execute("PRAGMA table_info(ks_task)")}:
-            conn.execute("ALTER TABLE ks_task ADD COLUMN log TEXT NOT NULL DEFAULT ''")
+        for table, columns in (
+            ("ks_task", {"log": "TEXT NOT NULL DEFAULT ''"}),
+            ("ks_identity", {"last_scan_started_at": "TEXT"}),
+            ("ks_task_author", {"profile_id": "TEXT", "scan_started_at": "TEXT"}),
+        ):
+            existing = {column[1] for column in conn.execute(f"PRAGMA table_info({table})")}
+            for column, definition in columns.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         conn.execute("""
             INSERT OR IGNORE INTO ks_alias(id,author_id,kind)
             SELECT id,id,CASE WHEN id <> '' AND id NOT GLOB '*[^0-9]*'
@@ -244,6 +251,9 @@ def merge_archives(primary, secondary, folder, profile):
             raise ValueError("主页归属已变动，请重新核对")
         conn.execute("UPDATE ks_identity SET profile_id=?,verified_at=? WHERE author_id=?",
                      (profile, now(), primary))
+        conn.execute("""UPDATE ks_identity SET last_scan_started_at=(
+                        SELECT MAX(last_scan_started_at) FROM ks_identity WHERE author_id IN (?,?))
+                        WHERE author_id=?""", (primary, secondary, primary))
         conn.execute("""UPDATE ks_alias SET kind='historical',replaced_at=?
                         WHERE author_id IN (?,?) AND kind='profile' AND id<>?""",
                      (now(), primary, secondary, profile))

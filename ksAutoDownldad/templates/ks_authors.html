@@ -16,6 +16,12 @@
     <option value="{{ n }}" {{ 'selected' if filters.get('stars','1')|int == n }}>≥ {{ n }} 星</option>{% endfor %}</select>
   <select name="collection" aria-label="收藏夹"><option value="">全部收藏夹</option>{% for n in collections %}
     <option {{ 'selected' if filters.get('collection') == n }}>{{ n }}</option>{% endfor %}</select>
+  <select name="sort" aria-label="排序">
+    <option value="">默认排序</option>
+    {% for value,label in [('created_desc','建档时间 · 最新优先'),('created_asc','建档时间 · 最早优先'),('scan_desc','提取时间 · 最新优先'),('scan_asc','提取时间 · 最早优先')] %}
+    <option value="{{ value }}" {{ 'selected' if filters.get('sort') == value }}>{{ label }}</option>
+    {% endfor %}
+  </select>
   <label><input type="checkbox" name="favorite" value="1" {{ 'checked' if filters.get('favorite') }}> 特别喜欢</label>
   <button>筛选</button>
 </form>
@@ -47,16 +53,19 @@
 {% for a in rows %}
 <article>
   <header>
-    <div><a class="author-name" href="/creator/{{ a.id|urlencode }}">{{ a.name or a.id }}</a>
-      <div class="muted">{{ a.id }}{% if a.profile_id and a.profile_id != a.id %} → {{ a.profile_id }}{% endif %}</div></div>
-    {% if a.tracking == 'track' %}<label><input type="checkbox" class="track-select" value="{{ a.id }}"> 本轮追更</label>{% endif %}
+    <a class="author-name" href="/creator/{{ a.id|urlencode }}">{{ a.name or a.id }}</a>
+    <label data-track-selection {{ 'hidden' if a.tracking != 'track' }}><input type="checkbox" class="track-select" value="{{ a.id }}"> 本轮追更</label>
   </header>
-  {% if a.tracking == 'track' %}
-  <p class="muted">{% if a.next_tracking_check %}
-    上次完整检查 {{ a.baseline|replace('T',' ') }} · 下次可检查 {{ a.next_tracking_check.strftime('%Y-%m-%d %H:%M:%S') }}
-    {% else %}尚无完整检查记录 · 本轮可检查{% endif %}
-  </p>
-  {% endif %}
+  <div class="muted author-metadata">
+    {% if a.original_ids %}<div>原始数字 ID {{ a.original_ids }}</div>{% endif %}
+    {% if a.profile_id and not a.profile_id.isdigit() %}
+    <div>{{ '转换后 ID' if a.original_ids else '主页 ID' }} {{ a.profile_id }}</div>
+    {% elif not a.original_ids %}<div>归档 ID {{ a.id }}</div>{% endif %}
+    <div>建档时间 {{ a.library_added_at|replace('T',' ') if a.library_added_at else '未记录' }}{% if a.created_at and a.first_seen == a.created_at %}（旧目录扫描无法还原）{% endif %}</div>
+    <div>最近一次提取开始时间 {{ a.last_scan|replace('T',' ') if a.last_scan else '未记录' }}</div>
+    <div>最近一次完整检查时间 {{ a.checked|replace('T',' ') if a.checked else '未记录' }}</div>
+  </div>
+  <p class="muted" data-track-schedule {{ 'hidden' if a.tracking != 'track' }}>{{ a.tracking_schedule }}</p>
   <div class="media-grid" data-author="{{ a.id }}"><span class="muted">正在准备预览</span></div>
   <div class="row actions">
     <button data-refresh>换一组</button>
@@ -66,7 +75,7 @@
     <button data-action="/api/library/exclusions" data-payload='{{ {"id":a.id,"remove":a.excluded}|tojson }}' data-reload>
       {{ '恢复喜欢列表提取' if a.excluded else '不再从喜欢列表提取' }}</button>
   </div>
-  <form class="row" data-post="/api/library/authors/{{ a.id|urlencode }}" data-reload>
+  <form class="row" data-post="/api/library/authors/{{ a.id|urlencode }}" data-tracking>
     <input type="hidden" name="action" value="tracking">
     <select name="value" aria-label="追更状态">
       {% for value,label in [('undecided','待决定'),('track','继续追更'),('archive','只保留归档')] %}

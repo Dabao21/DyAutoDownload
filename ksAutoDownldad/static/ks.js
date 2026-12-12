@@ -42,8 +42,7 @@
     return data;
   }
 
-  async function postForm(form) {
-    const action = parseForm(form);
+  async function postForm(form, action) {
     if (form.dataset.linkId) {
       action.kind = "verify";
       action.entries = [{id: form.dataset.linkId, anchor: form.dataset.anchor, chosen: action.chosen}];
@@ -51,8 +50,21 @@
       return api("/api/library/jobs", {method: "POST", headers: {"Content-Type":"application/json"},
         body: JSON.stringify(action)});
     }
-    const body = action;
-    return api(form.dataset.post, {method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body)});
+    return api(form.dataset.post, {method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(action)});
+  }
+
+  function updateTracking(form, result) {
+    const card = form.closest("article");
+    const selection = card.querySelector("[data-track-selection]");
+    const checkbox = selection.querySelector("input");
+    const schedule = card.querySelector("[data-track-schedule]");
+    const tracking = result.tracking === "track";
+    selection.hidden = schedule.hidden = !tracking;
+    schedule.textContent = result.schedule;
+    if (!tracking && checkbox.checked) {
+      checkbox.checked = false;
+      checkbox.dispatchEvent(new Event("change", {bubbles: true}));
+    }
   }
 
   document.addEventListener("submit", async event => {
@@ -60,12 +72,21 @@
     if (form.id === "recall-form") return;
     if (!form.matches("[data-post]") && !form.matches("[data-link-id]")) return;
     event.preventDefault();
+    const tracking = form.hasAttribute("data-tracking");
+    const button = form.querySelector("button");
+    if (tracking && button.disabled) return;
+    const action = parseForm(form);
+    if (tracking) button.disabled = form.elements.value.disabled = true;
     try {
-      const result = await postForm(form);
+      const result = await postForm(form, action);
       message(result.message || "已保存");
-      if (result.url) location.assign(result.url);
+      if (tracking) updateTracking(form, result);
+      else if (result.url) location.assign(result.url);
       else if (form.dataset.reload !== undefined) location.reload();
     } catch (error) { message(error.message, true); }
+    finally {
+      if (tracking) button.disabled = form.elements.value.disabled = false;
+    }
   });
 
   document.addEventListener("click", async event => {
@@ -280,6 +301,8 @@
   const taskLog = document.getElementById("task-log");
   if (taskLog) {
     const liveStatus = document.getElementById("task-live-status");
+    const authors = document.getElementById("task-authors");
+    let authorMarkup = authors.innerHTML;
     let active = true;
     window.addEventListener("beforeunload", () => active = false);
     async function poll() {
@@ -294,6 +317,12 @@
             if (atBottom) taskLog.scrollTop = taskLog.scrollHeight;
           }
           if (!data.running) { setTimeout(() => location.reload(), 1000); return; }
+          const response = await fetch(authors.dataset.source, {cache: "no-store"});
+          if (!response.ok) throw new Error(response.statusText);
+          const markup = await response.text();
+          if (markup !== authorMarkup) {
+            authors.innerHTML = authorMarkup = markup;
+          }
         } else {
           location.reload();
           return;
