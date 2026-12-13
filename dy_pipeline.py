@@ -26,10 +26,12 @@ import threading
 import socket
 import subprocess
 import sqlite3
+import tempfile
 import uuid
 import requests
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from playwright.sync_api import sync_playwright
 
 LEGACY_BASE_DIR = r"K:\DY autoDownload"
@@ -70,6 +72,12 @@ DATA_FILE = os.path.join(DATA_DIR, "dy_data.txt")
 DB_PATH = os.path.join(DATA_DIR, "dy_manager.db")
 MAX_RETRIES = 3
 DEFAULT_WORKERS = 4
+DOWNLOAD_CHUNK_SIZE = 256 * 1024
+DOWNLOAD_PROGRESS_INTERVAL = 2
+DOWNLOAD_EVENT_BATCH = 128
+DOWNLOAD_EVENT_INTERVAL = 5
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
 
 # Chrome 调试端口（CDP 模式，连接已有 Chrome 复用登录态）
 if os.name == "nt":
@@ -86,7 +94,6 @@ CHROME_PATH = os.environ.get("DYAUTODOWNLOAD_CHROME_PATH", DEFAULT_CHROME_PATH)
 CHROME_DEBUG_USER_DATA = os.path.expanduser(
     os.environ.get("DYAUTODOWNLOAD_CHROME_USER_DATA", DEFAULT_CHROME_USER_DATA))
 
-_progress_lock = threading.RLock()
 CANCEL_EVENT = threading.Event()
 
 
@@ -101,6 +108,7 @@ def init_db():
         sec_uid TEXT,
         aweme_count INTEGER DEFAULT 0,
         last_checked INTEGER DEFAULT 0,
+        last_extracted_at TEXT,
         downloaded_count INTEGER DEFAULT 0,
         photo_count INTEGER DEFAULT 0,
         video_count INTEGER DEFAULT 0,
@@ -124,6 +132,8 @@ def init_db():
         updated_at TEXT
     )""")
     c.execute("CREATE INDEX IF NOT EXISTS idx_authors_folder_path ON authors(folder_path)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_works_file_path ON works(file_path)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_works_author ON works(author_id)")
     c.executescript("""
         CREATE TABLE IF NOT EXISTS download_tasks (
             task_id TEXT PRIMARY KEY,
@@ -133,7 +143,8 @@ def init_db():
             finished_at TEXT,
             target_author_count INTEGER NOT NULL DEFAULT 0,
             summary TEXT NOT NULL DEFAULT '',
-            plan_json TEXT NOT NULL DEFAULT '{}'
+            plan_json TEXT NOT NULL DEFAULT '{}',
+            records_download_bytes INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS task_authors (
             task_id TEXT NOT NULL,
@@ -155,6 +166,7 @@ def init_db():
             author_id TEXT NOT NULL DEFAULT '',
             aweme_id TEXT NOT NULL DEFAULT '',
             message TEXT NOT NULL DEFAULT '',
+            downloaded_bytes INTEGER,
             created_at TEXT NOT NULL,
             FOREIGN KEY(task_id) REFERENCES download_tasks(task_id)
         );
@@ -209,6 +221,17 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_work_media_work
             ON work_media(author_id, aweme_id, media_index);
         CREATE INDEX IF NOT EXISTS idx_work_media_path ON work_media(file_path);
+        CREATE TABLE IF NOT EXISTS removed_work_images (
+            author_id TEXT NOT NULL,
+            aweme_id TEXT NOT NULL,
+            image_number INTEGER NOT NULL,
+            PRIMARY KEY(author_id, aweme_id, image_number)
+        );
+        CREATE TABLE IF NOT EXISTS likes_exclusions (
+            author_id TEXT PRIMARY KEY,
+            sec_uid TEXT NOT NULL DEFAULT '',
+            nickname TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS schema_migrations (
             migration_key TEXT PRIMARY KEY,
             applied_at TEXT NOT NULL
@@ -286,6 +309,16 @@ def init_db():
     for col in ("need_confirm", "photo_count", "video_count", "pending_work_count"):
         if col not in existing_cols:
             c.execute(f"ALTER TABLE authors ADD COLUMN {col} INTEGER DEFAULT 0")
+    if "last_extracted_at" not in existing_cols:
+        c.execute("ALTER TABLE authors ADD COLUMN last_extracted_at TEXT")
+        c.execute("""WITH latest AS (SELECT author_id, MAX(created_at) AS extracted_at FROM task_events
+                                     WHERE event_type='author_extract_completed' GROUP BY author_id)
+                     UPDATE authors SET last_extracted_at=(SELECT extracted_at FROM latest
+                                                           WHERE latest.author_id=authors.author_id)
+                     WHERE author_id IN (SELECT author_id FROM latest)""")
+    event_columns = {row[1] for row in c.execute("PRAGMA table_info(task_events)")}
+    if "downloaded_bytes" not in event_columns:
+        c.execute("ALTER TABLE task_events ADD COLUMN downloaded_bytes INTEGER")
     work_columns={row[1] for row in c.execute("PRAGMA table_info(works)").fetchall()}
     if "expected_media_count" not in work_columns:
         c.execute("ALTER TABLE works ADD COLUMN expected_media_count INTEGER")
@@ -301,11 +334,26 @@ def init_db():
     task_columns={row[1] for row in c.execute("PRAGMA table_info(download_tasks)").fetchall()}
     if "plan_json" not in task_columns:
         c.execute("ALTER TABLE download_tasks ADD COLUMN plan_json TEXT NOT NULL DEFAULT '{}' ")
+    if "records_download_bytes" not in task_columns:
+        c.execute("ALTER TABLE download_tasks ADD COLUMN records_download_bytes INTEGER NOT NULL DEFAULT 0")
     c.execute("""UPDATE authors SET pending_work_count=aweme_count
                  WHERE need_confirm=1 AND pending_work_count=0""")
     if not c.execute("SELECT 1 FROM schema_migrations WHERE migration_key='work_media_v1'").fetchone():
         migrate_work_media(c)
         c.execute("INSERT INTO schema_migrations(migration_key,applied_at) VALUES('work_media_v1',?)",
+                  (datetime.now().isoformat(),))
+    if not c.execute("SELECT 1 FROM schema_migrations WHERE migration_key='orphan_work_media_v1'").fetchone():
+        # Older deletion routes removed works while leaving their media rows behind.
+        orphan_media = """NOT EXISTS (SELECT 1 FROM works w WHERE w.aweme_id=work_media.aweme_id AND w.author_id=work_media.author_id)
+                          AND NOT EXISTS (SELECT 1 FROM pending_works p WHERE p.author_id=work_media.author_id
+                                          AND p.aweme_id=work_media.aweme_id)"""
+        c.execute(f"""UPDATE library_issues SET status='dismissed'
+                      WHERE status='open' AND issue_type='missing_file' AND EXISTS (
+                          SELECT 1 FROM work_media WHERE work_media.file_path=library_issues.file_path
+                          AND work_media.author_id=library_issues.author_id AND work_media.aweme_id=library_issues.aweme_id
+                          AND {orphan_media})""")
+        c.execute(f"DELETE FROM work_media WHERE {orphan_media}")
+        c.execute("INSERT INTO schema_migrations(migration_key,applied_at) VALUES('orphan_work_media_v1',?)",
                   (datetime.now().isoformat(),))
     # 默认配置
     c.execute("INSERT OR IGNORE INTO system_config (key, value, updated_at) VALUES ('skip_downloaded_days', '3', ?)",
@@ -362,8 +410,18 @@ def run_library_scan(scan_id, cancel_event=None, batch_size=500, progress_callba
     conn.execute("UPDATE library_scan_directories SET status='queued' WHERE scan_id=? AND status='running'", (scan_id,))
     conn.commit()
 
+    exclusions = likes_exclusion_keys(conn)
+    excluded_author_ids = exclusions | {
+        row["author_id"] for row in conn.execute("SELECT author_id,sec_uid FROM authors")
+        if row["sec_uid"] in exclusions
+    }
+
     def issue(issue_type, author_id="", aweme_id="", file_path="", evidence=""):
         nonlocal issue_count
+        if author_id in excluded_author_ids and issue_type in {
+            "missing_author_directory", "missing_file", "missing_media_record"
+        }:
+            return
         cursor = conn.execute("""INSERT OR IGNORE INTO library_issues
                                 (scan_id,issue_type,author_id,aweme_id,file_path,evidence,created_at)
                                 VALUES(?,?,?,?,?,?,?)""",
@@ -553,14 +611,26 @@ def get_db():
     return conn
 
 
+def likes_exclusion_keys(conn=None):
+    if conn is None:
+        conn = get_db()
+        try:
+            return likes_exclusion_keys(conn)
+        finally:
+            conn.close()
+    return {key for row in conn.execute("""SELECT e.author_id,e.sec_uid,a.author_id,a.sec_uid
+                                            FROM likes_exclusions e LEFT JOIN authors a ON a.author_id=e.author_id""")
+            for key in row if key}
+
+
 def create_download_task(task_type, target_author_count=0, plan_snapshot=None):
     cleanup_completed_tasks()
     task_id = uuid.uuid4().hex
     now = datetime.now().isoformat()
     conn = get_db()
     conn.execute("""INSERT INTO download_tasks
-                    (task_id, task_type, status, started_at, target_author_count,plan_json)
-                    VALUES (?, ?, 'running', ?, ?, ?)""",
+                    (task_id, task_type, status, started_at, target_author_count,plan_json,records_download_bytes)
+                    VALUES (?, ?, 'running', ?, ?, ?, 1)""",
                  (task_id, task_type, now, target_author_count,
                   json.dumps(plan_snapshot or {},ensure_ascii=False)))
     conn.commit()
@@ -571,17 +641,32 @@ def create_download_task(task_type, target_author_count=0, plan_snapshot=None):
 
 def record_task_event(task_id,event_type,author_id="",aweme_id="",message=""):
     if not task_id:return
-    record_task_events(task_id,[(event_type,author_id,aweme_id,message)])
+    record_task_events(task_id,[(event_type,author_id,aweme_id,message,None)])
 
 
 def record_task_events(task_id,events):
     if not task_id or not events:return
     conn=get_db()
     created_at=datetime.now().isoformat()
-    conn.executemany("INSERT INTO task_events(task_id,event_type,author_id,aweme_id,message,created_at) VALUES(?,?,?,?,?,?)",
-                     [(task_id,event_type,author_id or "",aweme_id or "",str(message)[:1000],created_at)
-                      for event_type,author_id,aweme_id,message in events])
+    conn.executemany("""INSERT INTO task_events(task_id,event_type,author_id,aweme_id,message,created_at,downloaded_bytes)
+                        VALUES(?,?,?,?,?,?,?)""",
+                     [(task_id,event_type,author_id or "",aweme_id or "",str(message)[:1000],created_at,downloaded_bytes)
+                      for event_type,author_id,aweme_id,message,downloaded_bytes in events])
     conn.commit();conn.close()
+
+
+def record_author_extraction(task_id, author_id, work_count):
+    now = datetime.now().isoformat()
+    conn = get_db()
+    try:
+        with conn:
+            conn.execute("UPDATE authors SET last_extracted_at=? WHERE author_id=?", (now, author_id))
+            if task_id:
+                conn.execute("""INSERT INTO task_events(task_id,event_type,author_id,message,created_at)
+                                VALUES(?,'author_extract_completed',?,?,?)""",
+                             (task_id, author_id, f"提取到 {work_count} 条作品", now))
+    finally:
+        conn.close()
 
 
 def cleanup_completed_tasks(retention_days=30):
@@ -1602,7 +1687,7 @@ def scroll_and_collect(page, max_rounds=10, since=0, target_ids=None):
     result = extract_works_from_page(page)
     if result.get("error"):
         print(f"    ❌ 提取失败: {result['error']}")
-        return []
+        raise ValueError(result["error"])
 
     absorb(result)
     print(f"    📊 初始提取: {len(all_works)} 个作品")
@@ -1802,30 +1887,36 @@ def extract_liked_authors(page, start_idx, end_idx):
         page.wait_for_timeout(5000)
     except Exception as e:
         print(f"    ❌ 喜欢页面加载失败: {e}")
-        return []
+        return None
 
     if check_login_status(page):
         print(f"    ⚠️ 需要登录才能查看喜欢作品")
         if not wait_for_login(page):
-            return []
+            return None
 
     target_count = end_idx
     all_works = scroll_and_collect_liked(page, target_count)
 
     if not all_works:
         print(f"    ❌ 未能提取到任何喜欢作品")
-        return []
+        return None
 
     selected = all_works[start_idx - 1:end_idx]
+    if not selected:
+        return None
     print(f"\n    📋 选中第{start_idx}~第{min(end_idx, len(all_works))}个, 共{len(selected)}个作品")
 
     seen_sec_uids = set()
     unique_authors = []
+    excluded = likes_exclusion_keys()
     for work in selected:
         author = work.get("authorInfo", {})
         sec_uid = author.get("secUid", "")
         if sec_uid and sec_uid not in seen_sec_uids:
             seen_sec_uids.add(sec_uid)
+            if liked_author_is_excluded(author, excluded):
+                print(f"    ⏭️ 已设为不再从喜欢列表提取：{author.get('nickname') or sec_uid}")
+                continue
             unique_authors.append({
                 "secUid": sec_uid,
                 "uid": author.get("uid", ""),
@@ -1840,7 +1931,11 @@ def extract_liked_authors(page, start_idx, end_idx):
     for i, a in enumerate(unique_authors, 1):
         print(f"       {i}. {a['nickname']} (secUid: {a['secUid'][:25]}...)")
 
-    return unique_authors
+    return unique_authors if seen_sec_uids else None
+
+
+def liked_author_is_excluded(author, excluded):
+    return any(str(author.get(key) or "") in excluded for key in ("secUid", "uniqueId", "shortId"))
 
 
 def extract_liked_new_authors(page, target_count, skip_days):
@@ -1858,18 +1953,20 @@ def extract_liked_new_authors(page, target_count, skip_days):
         page.wait_for_timeout(5000)
     except Exception as e:
         print(f"    ❌ 喜欢页面加载失败: {e}")
-        return []
+        return None
 
     if check_login_status(page):
         print(f"    ⚠️ 需要登录才能查看喜欢作品")
         if not wait_for_login(page):
-            return []
+            return None
 
     new_authors = []
     seen_sec_uids = set()
     seen_aweme_ids = set()
     scanned = 0
     skipped = 0
+    excluded_count = 0
+    excluded = likes_exclusion_keys()
     no_new_rounds = 0
 
     page.wait_for_timeout(3000)
@@ -1878,7 +1975,7 @@ def extract_liked_new_authors(page, target_count, skip_days):
     while True:
         if result.get("error"):
             print(f"    ❌ 提取失败: {result['error']}")
-            break
+            return new_authors or None
 
         new_works = 0
         for work in result.get("works", []):
@@ -1894,6 +1991,11 @@ def extract_liked_new_authors(page, target_count, skip_days):
                 continue
             seen_sec_uids.add(sec_uid)
             scanned += 1
+
+            if liked_author_is_excluded(author, excluded):
+                excluded_count += 1
+                print(f"    ⏭️ 已设为不再从喜欢列表提取：{author.get('nickname') or sec_uid}")
+                continue
 
             if is_recently_checked(sec_uid, skip_days, author.get("uniqueId", "")):
                 skipped += 1
@@ -1940,7 +2042,7 @@ def extract_liked_new_authors(page, target_count, skip_days):
 
         result = extract_liked_works_from_page(page)
 
-    print(f"    👥 提取 {len(new_authors)} 个新博主 (扫描{scanned}个, 跳过{skipped}个已下载)")
+    print(f"    👥 提取 {len(new_authors)} 个新博主 (扫描{scanned}个, 跳过{skipped}个已下载, 排除{excluded_count}个)")
     for i, a in enumerate(new_authors, 1):
         print(f"       {i}. {a['nickname']} (来自: {a['fromDesc']})")
 
@@ -1982,7 +2084,7 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
             page.wait_for_timeout(8000)
         except Exception as e:
             print(f"    ❌ 主页加载失败: {e}")
-            user_data = {"original_id": raw_id, "sec_uid": sec_uid, "works": []}
+            user_data = {"original_id": raw_id, "sec_uid": sec_uid, "works": [], "task_status": "failed"}
             save_task_payload(task_id, user_data) if task_id else save_user_data(user_data)
             save_task_author_result(task_id, str(raw_id), "failed", error=str(e))
             all_user_data.append(user_data)
@@ -1991,7 +2093,7 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
         if check_login_status(page):
             print(f"    ⚠️ 需要登录才能查看")
             if not wait_for_login(page):
-                user_data = {"original_id": raw_id, "sec_uid": sec_uid, "works": []}
+                user_data = {"original_id": raw_id, "sec_uid": sec_uid, "works": [], "task_status": "failed"}
                 save_task_payload(task_id, user_data) if task_id else save_user_data(user_data)
                 save_task_author_result(task_id, str(raw_id), "failed", error="登录后仍无法继续")
                 all_user_data.append(user_data)
@@ -2029,12 +2131,17 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
 
         # 增量时间门槛：跳过置顶后，倒序区遇到早于 last_checked 的作品即停止滚动
         last_checked = get_last_checked(display_id)
+        save_task_author_result(task_id, display_id, "extracting", last_checked)
 
         if last_checked:
             print(f"    🕒 增量门槛: 只提取 {last_checked} 之后发布的作品")
-        works = scroll_and_collect(page, since=last_checked)
-        record_task_event(task_id,"author_extract_completed",display_id,
-                          message=f"提取到 {len(works)} 条作品")
+        try:
+            works = scroll_and_collect(page, since=last_checked)
+        except Exception as exc:
+            print(f"    ❌ 作品提取失败: {exc}")
+            save_task_author_result(task_id, display_id, "failed", last_checked, error=str(exc))
+            continue
+        record_author_extraction(task_id, display_id, len(works))
 
         # 阈值只比较归档基准时间后的作品数，不扣除已归档作品 ID。
         confirm_threshold = int(get_config("works_confirm_threshold", "500"))
@@ -2074,7 +2181,7 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
         save_task_author_result(task_id, display_id, "extracted", last_checked, len(works), 0)
         all_user_data.append(user_data)
 
-        print(f"    💾 数据已写入 dy_data.txt")
+        print("    💾 提取结果已写入 SQLite" if task_id else "    💾 数据已写入 dy_data.txt")
 
         if user_idx < len(user_ids):
             wait = 5
@@ -2084,87 +2191,81 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
     return all_user_data
 
 
-def download_file(url, filepath, max_retries=MAX_RETRIES, quiet=False):
+def download_file(url, filepath, max_retries=MAX_RETRIES, quiet=False, *, session=None, cancel_event=None, return_size=False):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
         "Referer": "https://www.douyin.com/",
+        "Accept-Encoding": "identity",
     }
+    get = session.get if session is not None else requests.get
 
     for attempt in range(1, max_retries + 1):
+        if cancel_event and cancel_event.is_set():
+            return False
+        temporary_path = None
         try:
-            req_headers = dict(headers)
-            existing_size = 0
-            if os.path.exists(filepath):
-                existing_size = os.path.getsize(filepath)
-                if existing_size > 0:
-                    req_headers["Range"] = f"bytes={existing_size}-"
-
-            resp = requests.get(url, headers=req_headers, timeout=60)
-
-            if resp.status_code == 416:
-                if not quiet:
-                    print(f"      ⏭️ 跳过(已完整下载)")
-                return True
-
-            if resp.status_code not in (200, 206):
-                if not quiet:
-                    print(f"      ❌ HTTP {resp.status_code}")
-                if attempt < max_retries:
-                    time.sleep(2 ** attempt)
-                    continue
+            with get(url, headers=headers, stream=True, timeout=(10, 60)) as response:
+                if response.status_code != 200:
+                    raise ValueError(f"HTTP {response.status_code}")
+                content_type = response.headers.get("Content-Type", "").lower()
+                if content_type.startswith(("text/", "application/json")):
+                    raise ValueError("CDN 未返回媒体文件")
+                length = response.headers.get("Content-Length")
+                encoding = response.headers.get("Content-Encoding", "identity").lower()
+                expected_size = int(length) if length and encoding == "identity" else None
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(filepath)),
+                                                 prefix=".dy-", suffix=".part", delete=False) as output:
+                    temporary_path = output.name
+                    size = 0
+                    for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
+                        if cancel_event and cancel_event.is_set():
+                            return False
+                        size += output.write(chunk)
+            if not size or (expected_size is not None and size != expected_size):
+                raise ValueError("媒体文件为空或大小与响应不符")
+            if cancel_event and cancel_event.is_set():
                 return False
-
-            content_type = resp.headers.get("Content-Type", "")
-            if "text/html" in content_type and not url.endswith(".html"):
-                if not quiet:
-                    print(f"      ❌ 返回HTML而非文件 (URL可能已过期)")
-                if attempt < max_retries:
-                    time.sleep(2 ** attempt)
-                    continue
-                return False
-
-            content_length = len(resp.content)
-            if resp.status_code == 206:
-                with open(filepath, "ab") as f:
-                    f.write(resp.content)
-                total = existing_size + content_length
+            os.replace(temporary_path, filepath)
+            temporary_path = None
+            if not quiet:
+                print(f"      ✅ {size / 1024:.0f}KB")
+            return size if return_size else True
+        except (OSError, ValueError, requests.RequestException) as exc:
+            if not quiet:
+                print(f"      ⚠️ 第{attempt}次失败: {exc}")
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
+        if attempt < max_retries:
+            if cancel_event:
+                if cancel_event.wait(2 ** attempt):
+                    return False
             else:
-                with open(filepath, "wb") as f:
-                    f.write(resp.content)
-                total = content_length
-
-            size_str = f"{total/1048576:.1f}MB" if total > 1048576 else f"{total/1024:.0f}KB"
-            if not quiet:
-                print(f"      ✅ {size_str}")
-            return True
-
-        except requests.exceptions.Timeout:
-            if not quiet:
-                print(f"      ⚠️ 请求超时(第{attempt}次)")
-            if attempt < max_retries:
                 time.sleep(2 ** attempt)
-            else:
-                if os.path.exists(filepath) and os.path.getsize(filepath) == 0:
-                    os.remove(filepath)
-                return False
-
-        except Exception as e:
-            if not quiet:
-                print(f"      ⚠️ 第{attempt}次失败: {e}")
-            if attempt < max_retries:
-                time.sleep(2 ** attempt)
-            else:
-                if not quiet:
-                    print(f"    ❌ 下载失败({max_retries}次重试后): {e}")
-                if os.path.exists(filepath) and os.path.getsize(filepath) == 0:
-                    os.remove(filepath)
-                return False
+    return False
 
 
 def work_has_video_media(work):
     """Return whether the extracted work contains a usable video address."""
     video = work.get("video") or {}
     return any(str(url).strip() for url in (video.get("playAddr") or []))
+
+
+def media_filename_identity(filename):
+    """Read the work ID and, for numbered images, the original image number."""
+    stem, ext = os.path.splitext(filename)
+    kinds = (("img_", IMAGE_EXTENSIONS), ("video_", VIDEO_EXTENSIONS))
+    for prefix, extensions in kinds:
+        if ext.lower() not in extensions or not stem.startswith(prefix):
+            continue
+        work = re.match(r"(\d+)(?=[_(]|$)", stem[len(prefix):])
+        if work:
+            number = re.search(r"_(\d+)$", stem[work.end() + len(prefix):]) if prefix == "img_" else None
+            return work.group(1), int(number.group(1)) if number else None
+    return "", None
 
 
 def work_has_image_media(work):
@@ -2270,92 +2371,90 @@ def save_user_data(user_data_entry):
 
 def parallel_download(all_download_items, workers=DEFAULT_WORKERS, cancel_event=None, task_id=None):
     if not all_download_items:
-        print(f"\n📋 没有需要下载的内容")
+        print("📋 没有需要下载的内容")
         return True
-
-    print(f"\n{'='*60}")
-    print(f"⬇️ 并行下载 ({workers} 线程)")
-    print(f"{'='*60}")
 
     pending = []
-
     for item in all_download_items:
-        if os.path.exists(item["filepath"]) and os.path.getsize(item["filepath"]) > 0:
-            print(f"  ⏭️ 跳过(已存在): {item['filename']}")
-            continue
-        pending.append(item)
-
+        path = item["filepath"]
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            pending.append(item)
+    skip_count = len(all_download_items) - len(pending)
     if not pending:
-        print(f"\n✅ 所有文件已存在，无需下载")
-        return True
+        print(f"✅ {skip_count} 个文件已存在，无需下载")
+        return not (cancel_event and cancel_event.is_set())
 
-    print(f"  📋 待下载: {len(pending)} 个文件")
-
-    success_count = 0
-    fail_count = 0
-    skip_count = 0
-    done_count = 0
     total = len(pending)
-    start_time = time.time()
+    print(f"⬇️ 并行下载（{workers} 线程）：待下载 {total} 个文件，已存在 {skip_count} 个", flush=True)
+    success_count = fail_count = cancelled_count = 0
+    start_time = last_progress = last_event_write = time.monotonic()
+    events = []
+    items = iter(pending)
+    worker_state = threading.local()
+    session_lock = threading.Lock()
 
-    for item in all_download_items:
-        if os.path.exists(item["filepath"]) and os.path.getsize(item["filepath"]) > 0:
-            skip_count += 1
+    with ExitStack() as sessions, ThreadPoolExecutor(max_workers=workers) as executor:
+        def download_one(item):
+            if not hasattr(worker_state, "session"):
+                with session_lock:
+                    worker_state.session = sessions.enter_context(requests.Session())
+            return download_file(item["url"], item["filepath"], quiet=True,
+                                 session=worker_state.session, cancel_event=cancel_event, return_size=True)
 
-    if skip_count > 0:
-        print(f"  ⏭️ 跳过已存在: {skip_count} 个文件")
+        futures = {}
 
-    def download_one(item):
-        nonlocal success_count, fail_count, done_count
-        with _progress_lock:
-            started = done_count + 1
-            print(f"  ⬇️ [{started}~] {item['filename']}")
-        ok = download_file(item["url"], item["filepath"], quiet=True)
-        with _progress_lock:
-            done_count += 1
-            elapsed = time.time() - start_time
-            speed = done_count / elapsed if elapsed > 0 else 0
-            eta = (total - done_count) / speed if speed > 0 else 0
-            eta_str = f"{int(eta//60)}m{int(eta%60)}s" if eta > 60 else f"{int(eta)}s"
-            if ok:
-                success_count += 1
-                size_str = ""
-                if os.path.exists(item["filepath"]):
-                    sz = os.path.getsize(item["filepath"])
-                    size_str = f" ({sz/1048576:.1f}MB)" if sz > 1048576 else f" ({sz/1024:.0f}KB)"
-                print(f"  ✅ [{done_count}/{total}] {item['filename']}{size_str} ETA:{eta_str}")
-            else:
-                fail_count += 1
-                print(f"  ❌ [{done_count}/{total}] {item['filename']} ETA:{eta_str}")
-        return ok
+        def fill_workers():
+            while len(futures) < workers and not (cancel_event and cancel_event.is_set()):
+                item = next(items, None)
+                if item is None:
+                    break
+                futures[executor.submit(download_one, item)] = item
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        for offset in range(0, len(pending), max(1, workers)):
-            if cancel_event and cancel_event.is_set():
-                print("  ⏹️ 已取消，当前并发批次结束后停止后续媒体项")
-                break
-            batch = pending[offset:offset + max(1, workers)]
-            futures = {executor.submit(download_one, item): item for item in batch}
-            batch_events=[]
-            for future in as_completed(futures):
-                item=futures[future]
+        fill_workers()
+        while futures:
+            finished, _ = wait(futures, timeout=1, return_when=FIRST_COMPLETED)
+            for future in finished:
+                item = futures.pop(future)
+                message = item.get("filename") or item["filepath"]
                 try:
-                    ok=future.result()
-                    batch_events.append(("media_downloaded" if ok else "media_failed",
-                                         item.get("author_id"),item.get("aweme_id"),
-                                         item.get("filename") or item.get("filepath")))
-                except Exception as e:
-                    with _progress_lock:
-                        done_count += 1
-                        fail_count += 1
-                    print(f"  ❌ [{done_count}/{total}] {item['filename']}: {e}")
-                    batch_events.append(("media_failed",item.get("author_id"),item.get("aweme_id"),str(e)))
-            record_task_events(task_id,batch_events)
+                    downloaded_bytes = future.result()
+                except Exception as exc:
+                    downloaded_bytes = 0
+                    message = f"{message}: {exc}"
+                if downloaded_bytes:
+                    success_count += 1
+                    event_type = "media_downloaded"
+                elif cancel_event and cancel_event.is_set():
+                    cancelled_count += 1
+                    continue
+                else:
+                    fail_count += 1
+                    event_type = "media_failed"
+                    print(f"  ❌ {message}")
+                if task_id:
+                    events.append((event_type, item.get("author_id"), item.get("aweme_id"), message,
+                                   int(downloaded_bytes) if downloaded_bytes else None))
+            fill_workers()
+            now = time.monotonic()
+            done_count = success_count + fail_count
+            if done_count == total or now - last_progress >= DOWNLOAD_PROGRESS_INTERVAL:
+                print(f"  ⬇️ {done_count}/{total} 个文件，成功 {success_count}，失败 {fail_count}", flush=True)
+                last_progress = now
+            if events and (len(events) >= DOWNLOAD_EVENT_BATCH or now - last_event_write >= DOWNLOAD_EVENT_INTERVAL):
+                record_task_events(task_id, events)
+                events.clear()
+                last_event_write = now
+    if events:
+        record_task_events(task_id, events)
 
-    elapsed = time.time() - start_time
+    cancelled = cancel_event is not None and cancel_event.is_set()
+    if cancelled:
+        unstarted = total - success_count - fail_count - cancelled_count
+        print(f"  ⏹️ 下载已取消，{cancelled_count} 个文件中断，{unstarted} 个文件未开始")
+    elapsed = time.monotonic() - start_time
     elapsed_str = f"{int(elapsed//60)}m{int(elapsed%60)}s" if elapsed > 60 else f"{int(elapsed)}s"
-    print(f"\n  📊 下载完成: {success_count} 成功, {fail_count} 失败, {skip_count} 跳过 (耗时{elapsed_str})")
-    return fail_count == 0 and not (cancel_event and cancel_event.is_set())
+    print(f"  📊 下载完成: {success_count} 成功, {fail_count} 失败, {skip_count} 跳过 (耗时{elapsed_str})", flush=True)
+    return fail_count == 0 and not cancelled
 
 
 def run_download(user_data, workers=DEFAULT_WORKERS, task_id=None, force_aweme_ids=()):
@@ -2373,16 +2472,27 @@ def run_download(user_data, workers=DEFAULT_WORKERS, task_id=None, force_aweme_i
         unique_id = ud.get("unique_id", "")
         short_id = ud.get("short_id", "")
         works = ud.get("works", [])
+        author_id = unique_id or short_id or original_id
 
         if not works:
+            if task_id and ud.get("task_status") is None and ud.get("sec_uid"):
+                conn = get_db()
+                previous = conn.execute("SELECT status FROM task_authors WHERE task_id=? AND author_id=?",
+                                        (task_id, author_id)).fetchone()
+                conn.close()
+                if not previous or previous["status"] == "extracted":
+                    save_task_author_result(task_id, author_id, "no_updates", get_last_checked(author_id))
             continue
-
-        author_id = unique_id or short_id or original_id
 
         # 增量过滤：时间门槛 + 已下载作品去重（都来自数据库）
         last_checked = get_last_checked(author_id)
         author_baselines[author_id] = last_checked
         downloaded = get_downloaded_work_ids(author_id)
+        conn = get_db()
+        removed_images = {}
+        for row in conn.execute("SELECT aweme_id,image_number FROM removed_work_images WHERE author_id=?", (author_id,)):
+            removed_images.setdefault(row["aweme_id"], set()).add(row["image_number"])
+        conn.close()
         if last_checked:
             print(f"   🕒 增量门槛: 只下载 {last_checked} 之后的作品")
         else:
@@ -2430,8 +2540,18 @@ def run_download(user_data, workers=DEFAULT_WORKERS, task_id=None, force_aweme_i
                 continue
 
             tasks = build_download_tasks(work, user_dir)
+            has_video = work_has_video_media(work)
+            images = work.get("images") or []
+            if has_video and not work_has_image_media(work):
+                images = []
+            removed = removed_images.get(aweme_id, set())
+            kept_tasks = [(index, task) for index, task in enumerate(tasks)
+                          if task[0] != "image" or media_filename_identity(task[3])[1] not in removed]
+            remaining_images = sum(image.get("index", 0) + 1 not in removed for image in images)
+            if images and not remaining_images and not has_video:
+                continue
             author_targets.setdefault(author_id, set()).add(aweme_id)
-            if not tasks:
+            if not kept_tasks:
                 now = datetime.now().isoformat()
                 conn = get_db()
                 conn.execute("""INSERT INTO pending_works
@@ -2445,8 +2565,13 @@ def run_download(user_data, workers=DEFAULT_WORKERS, task_id=None, force_aweme_i
                              (author_id, aweme_id, work.get("awemeType", 0), create_time,
                               task_id or "legacy", task_id or "legacy", "未生成可下载的媒体项", now))
                 conn.commit(); conn.close()
-            expected_media_count = len(work.get("images", [])) if work_media_kind(work) == "image" else 1
-            for media_index, (task_type, task_url, task_filepath, task_filename) in enumerate(tasks):
+            # Count the media requests that will actually run. A mixed video
+            # and image post has one video plus each downloadable image. Using
+            # work_media_kind() here would classify it as a video and expect
+            # only one file, while expected counts based on the raw image list
+            # can include images with no usable URL.
+            expected_media_count = len(kept_tasks)
+            for media_index, (task_type, task_url, task_filepath, task_filename) in kept_tasks:
                 all_download_items.append({
                     "type": task_type,
                     "url": task_url,
@@ -2469,6 +2594,11 @@ def run_download(user_data, workers=DEFAULT_WORKERS, task_id=None, force_aweme_i
 
         if skip_old or skip_done:
             print(f"   ⏭️ 跳过老作品 {skip_old} 个, 已下载 {skip_done} 个")
+        if author_id not in author_targets:
+            save_task_author_result(task_id, author_id, "no_updates", last_checked)
+
+    for author_id, targets in author_targets.items():
+        save_task_author_result(task_id, author_id, "downloading", author_baselines[author_id], len(targets))
 
     print(f"\n📡 共 {len(all_download_items)} 个下载项")
     parallel_download(all_download_items, workers, CANCEL_EVENT, task_id)
@@ -2492,7 +2622,9 @@ def run_download(user_data, workers=DEFAULT_WORKERS, task_id=None, force_aweme_i
         rate = completed / len(targets) if targets else 1.0
         total_targets += len(targets)
         total_completed += completed
-        status = "completed" if rate >= 0.95 else "retry_pending"
+        status = "completed" if completed == len(targets) else (
+            "cancelled" if CANCEL_EVENT.is_set() else "partial_complete" if rate >= 0.95 else "retry_pending"
+        )
         save_task_author_result(task_id, author_id, status, author_baselines.get(author_id, 0),
                                 len(targets), completed,
                                 f"{len(pending_ids)} 个作品待继续下载" if pending_ids else "")
@@ -2539,6 +2671,7 @@ def retry_pending_downloads(author_ids=None, work_ids=None, source_task_id=None,
     task_id = create_download_task("retry_pending", len(grouped))
     refreshed_data = []
     forced_ids = set()
+    extraction_failed = False
     total_pending = sum(len(items) for items in grouped.values())
     print(f"开始续传 {len(grouped)} 位博主、{total_pending} 个失败作品")
     try:
@@ -2557,15 +2690,19 @@ def retry_pending_downloads(author_ids=None, work_ids=None, source_task_id=None,
                 author = author_rows.get(author_id, {})
                 sec_uid = author.get("sec_uid") or author_id
                 print(f"\n[{author_index}/{len(grouped)}] {author.get('nickname') or author_id}：重新提取 {len(aweme_ids)} 个指定作品的地址")
+                save_task_author_result(task_id, author_id, "extracting", discovered_count=len(aweme_ids))
                 try:
                     page.goto(f"https://www.douyin.com/user/{sec_uid}", wait_until="domcontentloaded", timeout=30000)
                     page.wait_for_timeout(8000)
                     fresh_works = scroll_and_collect(page, since=0, target_ids=aweme_ids)
                 except Exception as exc:
                     print(f"    ❌ 作者页提取失败：{exc}")
-                    save_task_author_result(task_id, author_id, "failed", error=str(exc))
+                    extraction_failed = True
+                    save_task_author_result(task_id, author_id, "failed",
+                                            discovered_count=len(aweme_ids), error=str(exc))
                     continue
                 selected = [work for work in fresh_works if str(work.get("awemeId", "")) in aweme_ids]
+                record_author_extraction(task_id, author_id, len(selected))
                 refreshed_ids = {str(work.get("awemeId", "")) for work in selected}
                 print(f"    🎯 已重新获取 {len(refreshed_ids)}/{len(aweme_ids)} 个目标作品地址")
                 for missing_id in aweme_ids - refreshed_ids:
@@ -2593,10 +2730,13 @@ def retry_pending_downloads(author_ids=None, work_ids=None, source_task_id=None,
             browser.close()
         print(f"\n开始下载重新提取到地址的作品，共 {sum(len(item['works']) for item in refreshed_data)} 个作品")
         ok = run_download(refreshed_data, workers, task_id, forced_ids)
+        cancelled = CANCEL_EVENT.is_set()
+        ok = ok and not extraction_failed and not cancelled
         conn = get_db()
         remaining = conn.execute("SELECT COUNT(*) FROM pending_works WHERE status IN ('retry','failed','manual_review')").fetchone()[0]
         conn.close()
-        finish_download_task(task_id, "completed" if ok else "needs_attention",
+        status = "cancelled" if cancelled else "completed" if ok else "needs_attention"
+        finish_download_task(task_id, status,
                              f"续传后仍有 {remaining} 个待处理作品")
         return ok
     except Exception as exc:
@@ -2628,10 +2768,15 @@ def confirm_pending_work(author_id, aweme_id, note=""):
     if task_author and task_author["discovered_count"]:
         completed = min(task_author["discovered_count"], task_author["completed_count"] + 1)
         rate = completed / task_author["discovered_count"]
-        status = "completed" if rate >= 0.95 else "retry_pending"
-        conn.execute("""UPDATE task_authors SET completed_count=?,completion_rate=?,status=?,updated_at=?
+        status = "completed" if rate == 1 else "partial_complete" if rate >= 0.95 else "retry_pending"
+        remaining_count = conn.execute("""SELECT COUNT(*) FROM pending_works
+                                          WHERE last_task_id=? AND author_id=?
+                                          AND status IN ('retry','failed','manual_review')""",
+                                       (task_id, author_id)).fetchone()[0]
+        error = f"{remaining_count} 个作品待继续下载" if remaining_count else ""
+        conn.execute("""UPDATE task_authors SET completed_count=?,completion_rate=?,status=?,error=?,updated_at=?
                         WHERE task_id=? AND author_id=?""",
-                     (completed, rate, status, datetime.now().isoformat(), task_id, author_id))
+                     (completed, rate, status, error, datetime.now().isoformat(), task_id, author_id))
         unresolved_author = conn.execute("""SELECT 1 FROM task_authors
                                           WHERE task_id=? AND status IN ('failed','needs_confirmation','retry_pending')
                                           LIMIT 1""", (task_id,)).fetchone()
@@ -2692,6 +2837,9 @@ def _run_auto_impl(user_ids=None, extract_only=False, download_only=False,
                 print(f"{'='*60}")
 
                 authors = extract_liked_new_authors(page, like_top_count, skip_days)
+                if authors is None:
+                    browser.close()
+                    return False
                 if not authors:
                     print(f"   ⚠️ 本轮无新博主，结束循环")
                     break
@@ -2714,10 +2862,14 @@ def _run_auto_impl(user_ids=None, extract_only=False, download_only=False,
         if from_likes:
             start_idx, end_idx = like_range
             authors = extract_liked_authors(page, start_idx, end_idx)
-            if not authors:
+            if authors is None:
                 print(f"❌ 未能从喜欢作品中提取到作者")
                 browser.close()
                 return False
+            if not authors:
+                print("✅ 所选范围内没有需要处理的博主")
+                browser.close()
+                return True
 
             if skip_days > 0:
                 kept = []
@@ -2775,7 +2927,7 @@ def run_auto(user_ids=None, extract_only=False, download_only=False,
             user_data = load_task_payload(source_task_id)
             ok = run_download(user_data, workers, task_id)
             conn = get_db()
-            conn.execute("""INSERT OR REPLACE INTO task_authors
+            conn.execute("""INSERT OR IGNORE INTO task_authors
                             (task_id,author_id,status,baseline_time,discovered_count,completed_count,
                              completion_rate,error,updated_at)
                             SELECT ?,author_id,status,baseline_time,discovered_count,completed_count,
