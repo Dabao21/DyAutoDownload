@@ -25,6 +25,8 @@ PAUSE = threading.Event()
 PROGRESS = {"id": None, "log": "", "message": "空闲"}
 IDLE_AUTHOR_STATES = {"no_updates", "complete", "preview", "skipped", "registered", "ignored", "approved", "not_due"}
 RESUME_AUTHOR_STATES = {"interrupted", "failed", "running", "waiting"}
+COMPLETED_AUTHOR_STATES = {"complete", "registered", "preview", "approval", "threshold_met",
+                          "pending", "no_updates", "not_due", "skipped", "ignored", "approved"}
 DETAILS = {
     "complete": "已完成", "partial": "存在待处理项", "failed": "失败",
     "stopped": "已停止", "no_updates": "无新作品", "approval": "超阈值，待确认",
@@ -137,7 +139,18 @@ def continuation_info(task_id):
         else:
             source = None
             row = {}
-            if task.get("checkpoint_state") in {"next", "list_reading"} and task["state"] in {
+            # An author card records work that actually failed or was interrupted.
+            # Prefer that author ID over a list-reading cursor, which can be ahead
+            # of an earlier failed card when the task kept scanning after errors.
+            rows = conn.execute("""
+                SELECT * FROM ks_task_author
+                WHERE task_id=? AND state IN ('interrupted','failed','running','waiting')
+                ORDER BY COALESCE(position, 2147483647), rowid
+            """, (task_id,)).fetchall()
+            if rows:
+                row = dict(rows[0])
+                source = "author_state"
+            elif task.get("checkpoint_state") in {"next", "list_reading"} and task["state"] in {
                     "interrupted", "stopped", "failed"}:
                 if task["kind"] == "likes" and task.get("checkpoint_position"):
                     row = get(conn, """SELECT * FROM ks_task_author
@@ -228,11 +241,23 @@ def begin(task_id, entry):
 
 def result(task_id, input_id, state, message=None, **values):
     values.update(state=state, message=message or DETAILS.get(state, state))
+    preserved_message = None
     with db() as conn:
-        conn.execute("UPDATE ks_task_author SET " + ", ".join(f"{key}=?" for key in values) +
-                     " WHERE task_id=? AND input_id=?", (*values.values(), task_id, input_id))
+        current = get(conn, "SELECT state FROM ks_task_author WHERE task_id=? AND input_id=?",
+                      (task_id, input_id))
+        preserve_completed = (current.get("state") in COMPLETED_AUTHOR_STATES and
+                              state in {"running", "failed", "interrupted"})
+        if not preserve_completed:
+            conn.execute("UPDATE ks_task_author SET " + ", ".join(f"{key}=?" for key in values) +
+                         " WHERE task_id=? AND input_id=?", (*values.values(), task_id, input_id))
+        else:
+            preserved_message = current["state"]
     if state != "running":
-        log(f"{input_id} · {values['message']}")
+        if preserved_message:
+            preserved_label = DETAILS.get(preserved_message, preserved_message)
+            log(f"{input_id} · 保留本任务已有的“{preserved_label}”状态，忽略本次结果")
+        else:
+            log(f"{input_id} · {values['message']}")
 
 
 def policy(input_id, likes=False, fresh=False):
@@ -277,34 +302,49 @@ def liked_entries(site, params, task_id):
     profile = params["my_id"]
     position = 0
     resume_position = max(1, int(params.get("resume_position") or 1))
+    resume_input_id = params.get("resume_input_id")
+    resuming_by_id = bool(resume_input_id)
+    resume_target_found = not resume_input_id
     accepted = int(params.get("resume_accepted") or 0)
     seen = set()
-    if resume_position > 1:
-        with db() as conn:
-            seen.update(row[0] for row in conn.execute(
-                "SELECT author_id FROM ks_task_author WHERE task_id=? AND position<? AND author_id IS NOT NULL",
-                (task_id, resume_position)))
     first_n = params.get("first_n", False)
     scope = f"前 {params['end']} 位符合条件的博主" if first_n else f"点赞位次 {params['start']}–{params['end']}"
     log(f"正在打开喜欢列表 {profile} · 本轮范围 {scope}")
-    if resume_position > 1:
+    if resume_input_id:
+        log(f"继续当前任务 · 按博主 ID {resume_input_id} 定位恢复位置")
+    elif resume_position > 1:
         log(f"继续当前任务 · 从喜欢列表第 {resume_position} 条博主开始处理")
     site.navigate(f"/profile/{profile}")
     for items in site.pages("liked", profile):
         for item in items:
             check_stop()
             position += 1
-            save_likes_position(task_id, position)
-            if position < resume_position:
-                continue
-            if not first_n and position > params["end"]:
-                return
-            if not first_n and position < params["start"]:
-                continue
             author = item.get("author") or {}
             if not author.get("id"):
                 continue
             input_id = parse_id(author["id"])
+            is_resume_target = False
+            if not resume_target_found:
+                if input_id != resume_input_id:
+                    continue
+                resume_target_found = True
+                is_resume_target = True
+                log(f"继续目标已按博主 ID 找到 · {input_id} · 当前点赞位次 {position}（任务记录位次 {resume_position}）")
+            elif not resuming_by_id and position < resume_position:
+                continue
+            if not first_n and position > params["end"] and not is_resume_target:
+                return
+            if not first_n and position < params["start"] and not (resuming_by_id and resume_target_found):
+                continue
+            save_likes_position(task_id, position)
+            with db() as conn:
+                existing = get(conn, "SELECT state FROM ks_task_author WHERE task_id=? AND input_id=?",
+                               (task_id, input_id))
+            if existing.get("state") in COMPLETED_AUTHOR_STATES:
+                if first_n:
+                    accepted += 1
+                log(f"喜欢列表第 {position} 条 · {input_id} 已在本任务完成，跳过")
+                continue
             anchor, reason = policy(input_id, likes=True, fresh=first_n)
             if anchor in seen:
                 continue
@@ -326,6 +366,8 @@ def liked_entries(site, params, task_id):
             return
     if first_n and accepted < params["end"]:
         log(f"喜欢列表已读完，找到 {accepted} 位符合条件的博主，目标 {params['end']} 位")
+    if not resume_target_found:
+        raise SiteError(f"继续目标博主 {resume_input_id} 已不在当前喜欢列表，任务停止以免跳过该博主")
 
 
 def scan(site, profile, first, since="", targets=None, on_page=None):
