@@ -14,10 +14,10 @@ from urllib.parse import urlsplit
 
 import requests
 
-import ks_manager as legacy
-from ks_library import (archive_paths, archive_root, cleanup, db, excluded, get, identities, now,
-                        official_stats, parse_id, pending_for, register, settle_work, unavailable)
-from ks_site import Ambiguous, Missing, SiteError, Stopped, check_stop, pause, resolve, session, work_date
+from . import manager as legacy
+from .library import (archive_paths, archive_root, cleanup, db, excluded, get, identities, now,
+                      official_stats, parse_id, pending_for, register, settle_work, unavailable)
+from .site import Ambiguous, Missing, SiteError, Stopped, check_stop, pause, resolve, session, work_date
 
 LOCK = threading.Lock()
 PAUSE = threading.Event()

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import ks_manager as legacy
+from . import manager as legacy
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ks_alias (

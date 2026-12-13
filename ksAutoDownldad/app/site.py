@@ -14,9 +14,9 @@ from urllib.parse import urlencode, urlsplit
 
 from playwright.sync_api import sync_playwright
 
-import ks_manager as legacy
-from ks_library import db, identities, is_numeric, mark_unavailable, parse_id, register, unavailable
-from ks_pipeline import check_login_status, cookie_string_to_list
+from . import manager as legacy
+from .library import db, identities, is_numeric, mark_unavailable, parse_id, register, unavailable
+from .legacy_pipeline import check_login_status, cookie_string_to_list
 
 ORIGIN = "https://live.kuaishou.com"
 

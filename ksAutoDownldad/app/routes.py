@@ -16,10 +16,9 @@ from threading import BoundedSemaphore
 
 from flask import Response, abort, jsonify, redirect, render_template, request, send_file, url_for
 
-import ks_manager as legacy
-import ks_tasks as tasks
-from ks_library import (archive_paths, archive_root, db, excluded, folder_candidates, get, identities,
-                        is_numeric, merge_archives, parse_id, unavailable)
+from . import manager as legacy, tasks
+from .library import (archive_paths, archive_root, db, excluded, folder_candidates, get, identities,
+                      is_numeric, merge_archives, parse_id, unavailable)
 
 PAGE_SIZE = 50
 LIBRARY_ORDER = " ORDER BY a.favorite DESC,a.downloaded_count DESC,a.id"
