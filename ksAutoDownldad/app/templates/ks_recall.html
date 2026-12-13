@@ -5,13 +5,23 @@
 <div class="columns">
 <section>
   <h2>喜欢列表</h2>
-  <form data-post="/api/library/jobs">
+  <form id="likes-form" data-post="/api/library/jobs">
     <input type="hidden" name="kind" value="likes">
     <label>我的直播站主页 ID <input name="my_id" value="{{ profile }}" required></label>
-    <label><input name="first_n" type="checkbox"> 前 N 位符合条件的博主</label>
-    <div class="row">
-      <label>范围起点 <input type="number" name="start" value="1" min="1"></label>
-      <label>范围终点 / N <input type="number" name="end" value="5" min="1"></label>
+    <label>提取方式
+      <select name="likes_scope">
+        <option value="first_n">前 N 位符合增量条件的博主</option>
+        <option value="range">按点赞位次范围提取</option>
+      </select>
+    </label>
+    <div data-likes-count>
+      <label>博主数量 <input type="number" name="count" value="5" min="1" max="1000000" required></label>
+    </div>
+    <div data-likes-range hidden>
+      <div class="row">
+        <label>范围起点 <input type="number" name="start" value="1" min="1" max="1000000" required disabled></label>
+        <label>范围终点 <input type="number" name="end" value="5" min="1" max="1000000" required disabled></label>
+      </div>
     </div>
     <label><input name="download" type="checkbox"> 下载这批博主的作品</label>
     <label><input name="favorite" type="checkbox"> 标为特别喜欢</label>

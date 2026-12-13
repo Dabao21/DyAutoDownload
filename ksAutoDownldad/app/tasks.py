@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,12 +17,14 @@ import requests
 from . import manager as legacy
 from .library import (archive_paths, archive_root, cleanup, db, excluded, get, identities, now,
                       official_stats, parse_id, pending_for, register, settle_work, unavailable)
-from .site import Ambiguous, Missing, SiteError, Stopped, check_stop, pause, resolve, session, work_date
+from .site import (Ambiguous, BrowserDisconnected, Missing, SiteError, Stopped, check_stop, pause,
+                   resolve, session, work_date)
 
 LOCK = threading.Lock()
 PAUSE = threading.Event()
 PROGRESS = {"id": None, "log": "", "message": "空闲"}
 IDLE_AUTHOR_STATES = {"no_updates", "complete", "preview", "skipped", "registered", "ignored", "approved", "not_due"}
+RESUME_AUTHOR_STATES = {"interrupted", "failed", "running", "waiting"}
 DETAILS = {
     "complete": "已完成", "partial": "存在待处理项", "failed": "失败",
     "stopped": "已停止", "no_updates": "无新作品", "approval": "超阈值，待确认",
@@ -62,6 +64,47 @@ def status():
             "message": PROGRESS["message"]}
 
 
+def _checkpoint_row(conn, task_id):
+    return get(conn, "SELECT * FROM ks_task WHERE id=?", (task_id,))
+
+
+def save_checkpoint(task_id, input_id, *, position=None, index=None):
+    """Persist the author currently being processed before browser work starts."""
+    with db() as conn:
+        task = _checkpoint_row(conn, task_id)
+        current_id = task.get("checkpoint_input_id")
+        if current_id:
+            current = get(conn, "SELECT state FROM ks_task_author WHERE task_id=? AND input_id=?",
+                          (task_id, current_id))
+            if current.get("state") in RESUME_AUTHOR_STATES and current_id != input_id:
+                return
+        conn.execute("""UPDATE ks_task SET checkpoint_input_id=?,checkpoint_position=?,
+                     checkpoint_index=?,checkpoint_state='processing',checkpoint_updated_at=? WHERE id=?""",
+                     (input_id, position, index, now(), task_id))
+
+
+def advance_checkpoint(task_id, input_id, *, position=None, index=None):
+    """Move the durable cursor only after the current author reaches a terminal state."""
+    with db() as conn:
+        row = get(conn, "SELECT state FROM ks_task_author WHERE task_id=? AND input_id=?",
+                   (task_id, input_id))
+        if row.get("state") in RESUME_AUTHOR_STATES:
+            return
+        conn.execute("""UPDATE ks_task SET checkpoint_input_id=NULL,
+                     checkpoint_position=?,checkpoint_index=?,checkpoint_state='next',
+                     checkpoint_updated_at=? WHERE id=? AND checkpoint_input_id=?""",
+                     (position + 1 if position is not None else None,
+                      index + 1 if index is not None else None, now(), task_id, input_id))
+
+
+def save_likes_position(task_id, position):
+    """Persist the liked-list cursor while the next author card is being read."""
+    with db() as conn:
+        conn.execute("""UPDATE ks_task SET checkpoint_input_id=NULL,checkpoint_position=?,
+                     checkpoint_index=NULL,checkpoint_state='list_reading',checkpoint_updated_at=?
+                     WHERE id=? AND state='running'""", (position, now(), task_id))
+
+
 def launch(kind, params):
     if not LOCK.acquire(blocking=False):
         raise ValueError("已有快手任务在运行")
@@ -74,6 +117,101 @@ def launch(kind, params):
                                    (kind, json.dumps(params, ensure_ascii=False), now())).lastrowid
         PROGRESS["id"] = task_id
         threading.Thread(target=run, args=(task_id, kind, params), daemon=True).start()
+        return task_id
+    except BaseException:
+        LOCK.release()
+        raise
+
+
+def continuation_info(task_id):
+    """Return the durable checkpoint, with a fallback for tasks created before checkpoints."""
+    with db() as conn:
+        task = get(conn, "SELECT * FROM ks_task WHERE id=?", (task_id,))
+        if not task:
+            return None
+        checkpoint_id = task.get("checkpoint_input_id")
+        row = get(conn, "SELECT * FROM ks_task_author WHERE task_id=? AND input_id=?",
+                   (task_id, checkpoint_id)) if checkpoint_id else {}
+        if row and row.get("state") in RESUME_AUTHOR_STATES:
+            source = "checkpoint"
+        else:
+            source = None
+            row = {}
+            if task.get("checkpoint_state") in {"next", "list_reading"} and task["state"] in {
+                    "interrupted", "stopped", "failed"}:
+                if task["kind"] == "likes" and task.get("checkpoint_position"):
+                    row = get(conn, """SELECT * FROM ks_task_author
+                                  WHERE task_id=? AND position>=?
+                                  ORDER BY position,rowid LIMIT 1""",
+                              (task_id, task["checkpoint_position"]))
+                    if not row:
+                        row = {"input_id": None, "name": "", "position": task["checkpoint_position"],
+                               "state": "waiting"}
+                    source = "checkpoint"
+                elif task.get("checkpoint_index") is not None:
+                    params = json.loads(task["params"])
+                    entries = params.get("entries") or []
+                    index = task["checkpoint_index"]
+                    if 0 <= index < len(entries):
+                        entry = entries[index]
+                        row = {"input_id": entry.get("id"), "name": entry.get("name", ""),
+                               "position": None, "state": "waiting"}
+                if row and source is None:
+                    source = "checkpoint"
+        if not source:
+            rows = conn.execute("""
+                SELECT * FROM ks_task_author
+                WHERE task_id=? AND state IN ('interrupted','failed','running','waiting')
+                ORDER BY COALESCE(position, 2147483647), rowid
+            """, (task_id,)).fetchall()
+            if not rows:
+                return None
+            row = dict(rows[0])
+            source = "legacy"
+        info = dict(row)
+        if task["kind"] == "likes":
+            position = task.get("checkpoint_position") if source == "checkpoint" else row.get("position")
+            position = position or 1
+            completed_states = ("complete", "registered", "preview", "approval", "baseline",
+                                "threshold_met", "pending", "no_updates", "not_due")
+            placeholders = ",".join("?" for _ in completed_states)
+            completed = conn.execute(
+                f"""SELECT COUNT(*) FROM ks_task_author
+                    WHERE task_id=? AND position<? AND state IN ({placeholders})""",
+                (task_id, position, *completed_states)).fetchone()[0]
+            info["resume_position"] = position
+            info["resume_accepted"] = completed
+        else:
+            info["resume_index"] = task.get("checkpoint_index") if source == "checkpoint" else None
+        info["checkpoint_source"] = source
+        return {"task": task, "author": info}
+
+
+def continue_task(task_id):
+    """Resume the existing task row from its first interrupted author."""
+    if not LOCK.acquire(blocking=False):
+        raise ValueError("已有快手任务在运行")
+    try:
+        checkpoint = continuation_info(task_id)
+        if not checkpoint:
+            raise ValueError("当前任务没有可继续的中断博主")
+        task = checkpoint["task"]
+        if task["state"] == "running":
+            raise ValueError("任务正在运行")
+        params = json.loads(task["params"])
+        author = checkpoint["author"]
+        params["resume_input_id"] = author.get("input_id")
+        if task["kind"] == "likes":
+            params["resume_position"] = author["resume_position"]
+            params["resume_accepted"] = author["resume_accepted"]
+        elif author.get("resume_index") is not None:
+            params["resume_index"] = author["resume_index"]
+        legacy.reset_task_stop()
+        PAUSE.clear()
+        PROGRESS.update(id=task_id, log=task.get("log") or "", message="继续当前任务")
+        with db() as conn:
+            conn.execute("UPDATE ks_task SET state='running',ended_at=NULL,error=NULL WHERE id=?", (task_id,))
+        threading.Thread(target=run, args=(task_id, task["kind"], params), daemon=True).start()
         return task_id
     except BaseException:
         LOCK.release()
@@ -99,7 +237,7 @@ def result(task_id, input_id, state, message=None, **values):
 
 def policy(input_id, likes=False, fresh=False):
     with db() as conn:
-        author_id, alias, identity, _ = identities(conn, input_id)
+        author_id, alias, identity, author = identities(conn, input_id)
         profile = identity.get("profile_id") if alias.get("kind") != "historical" else None
         dead = unavailable(conn, input_id, profile)
         if dead:
@@ -108,10 +246,11 @@ def policy(input_id, likes=False, fresh=False):
             return author_id, "已排除喜欢列表提取"
         if likes and identity.get("tracking") == "archive":
             return author_id, "只保留归档"
-        baseline = identity.get("baseline")
-        if likes and fresh and baseline and baseline[:10] > (
-                date.today() - timedelta(days=int(legacy.get_config("liked_update_days", "7")))).isoformat():
-            return author_id, "最近已完整检查"
+        checked = identity.get("baseline") or author.get("last_checked")
+        if likes and fresh and checked:
+            due = next_tracking_check(checked, int(legacy.get_config("liked_update_days", "7")))
+            if due and datetime.now() < due:
+                return author_id, f"最近已检查，{due:%Y-%m-%d %H:%M:%S} 后可再次提取"
         return author_id, None
 
 
@@ -136,16 +275,28 @@ def record_scan_start(task_id, input_id, author_id):
 
 def liked_entries(site, params, task_id):
     profile = params["my_id"]
-    position = accepted = 0
+    position = 0
+    resume_position = max(1, int(params.get("resume_position") or 1))
+    accepted = int(params.get("resume_accepted") or 0)
     seen = set()
+    if resume_position > 1:
+        with db() as conn:
+            seen.update(row[0] for row in conn.execute(
+                "SELECT author_id FROM ks_task_author WHERE task_id=? AND position<? AND author_id IS NOT NULL",
+                (task_id, resume_position)))
     first_n = params.get("first_n", False)
     scope = f"前 {params['end']} 位符合条件的博主" if first_n else f"点赞位次 {params['start']}–{params['end']}"
     log(f"正在打开喜欢列表 {profile} · 本轮范围 {scope}")
+    if resume_position > 1:
+        log(f"继续当前任务 · 从喜欢列表第 {resume_position} 条博主开始处理")
     site.navigate(f"/profile/{profile}")
     for items in site.pages("liked", profile):
         for item in items:
             check_stop()
             position += 1
+            save_likes_position(task_id, position)
+            if position < resume_position:
+                continue
             if not first_n and position > params["end"]:
                 return
             if not first_n and position < params["start"]:
@@ -214,6 +365,8 @@ def scan(site, profile, first, since="", targets=None, on_page=None):
                 log(f"{profile} · 已找到 {len(found)}/{len(targets)} 条待续传作品")
             if targets is not None and targets <= found.keys():
                 break
+    except BrowserDisconnected:
+        raise
     except Exception as exc:
         complete = False
         error = str(exc)
@@ -445,7 +598,7 @@ def process(site, task_id, entry, params, kind, processed):
     found, complete, error = scan(site, profile, first, since or "", targets, persist_discovery)
     log(f"{input_id} · 时间范围内找到 {len(found)} 条作品" + (f" · {error}" if error else ""))
     threshold = int(legacy.get_config("works_confirm_threshold", "400"))
-    if targets is None and len(found) > threshold and not entry.get("approved"):
+    if complete and targets is None and len(found) > threshold and not entry.get("approved"):
         with db() as conn:
             conn.execute("UPDATE authors SET need_confirm=1,works_count=? WHERE id=?", (len(found), anchor))
         result(task_id, input_id, "approval", f"范围内发现 {len(found)} 条作品，超过阈值 {threshold}",
@@ -537,8 +690,18 @@ def process(site, task_id, entry, params, kind, processed):
 
 def run(task_id, kind, params):
     fatal = ""
+    fatal_state = None
     try:
         entries = params.get("entries", [])
+        resume_input_id = params.get("resume_input_id")
+        resume_index = params.get("resume_index")
+        if resume_index is not None and entries:
+            entries = entries[int(resume_index):]
+        elif resume_input_id and entries:
+            resume_index = next((index for index, entry in enumerate(entries)
+                                 if entry.get("id") == resume_input_id), None)
+            if resume_index is not None:
+                entries = entries[resume_index:]
         tracking_days = int(legacy.get_config("tracking_update_days", "7")) if kind == "tracking" else 0
         started = datetime.now()
         ready = []
@@ -588,11 +751,16 @@ def run(task_id, kind, params):
                     check_pause()
                     input_id = entry["id"]
                     attempts += 1
+                    entry_index = next((index for index, item in enumerate(params.get("entries", []))
+                                        if item.get("id") == input_id), attempts - 1)
                     progress = (f"喜欢列表第 {entry['position']} 条" if kind == "likes"
                                 else f"博主 {attempts}/{len(ready)}")
                     author_label = f"{entry['name']}（{input_id}）" if entry.get("name") else input_id
                     value = False
                     try:
+                        save_checkpoint(task_id, input_id,
+                                        position=entry.get("position") if kind == "likes" else None,
+                                        index=entry_index if kind != "likes" else None)
                         if processed and (kind != "likes" or params.get("download")):
                             wait = random.uniform(float(legacy.get_config("delay_author_min", "8")),
                                                   float(legacy.get_config("delay_author_max", "15")))
@@ -601,17 +769,35 @@ def run(task_id, kind, params):
                         log(f"{progress} · 开始处理 {author_label}")
                         result(task_id, input_id, "running")
                         value = process(site, task_id, entry, params, kind, processed)
+                        advance_checkpoint(task_id, input_id,
+                                           position=entry.get("position") if kind == "likes" else None,
+                                           index=entry_index if kind != "likes" else None)
                     except Ambiguous as exc:
                         result(task_id, input_id, "ambiguous", str(exc),
                                candidates=json.dumps(exc.candidates, ensure_ascii=False))
+                        advance_checkpoint(task_id, input_id,
+                                           position=entry.get("position") if kind == "likes" else None,
+                                           index=entry_index if kind != "likes" else None)
                     except Missing as exc:
                         result(task_id, input_id, "skipped" if kind == "likes" else "unavailable",
                                f"主页不可用 ID：{exc}")
+                        advance_checkpoint(task_id, input_id,
+                                           position=entry.get("position") if kind == "likes" else None,
+                                           index=entry_index if kind != "likes" else None)
                     except Stopped:
                         result(task_id, input_id, "interrupted")
                         raise
+                    except BrowserDisconnected as exc:
+                        message = f"浏览器连接已断开，任务中断：{exc}"
+                        result(task_id, input_id, "interrupted", message)
+                        log(f"{input_id} · {message}")
+                        raise
                     except Exception as exc:
                         result(task_id, input_id, "failed", str(exc))
+    except BrowserDisconnected as exc:
+        fatal = f"浏览器连接已断开，任务已中断：{exc}"
+        fatal_state = "interrupted"
+        log(f"任务中断 · {fatal}")
     except Stopped as exc:
         fatal = str(exc)
     except Exception as exc:
@@ -627,7 +813,7 @@ def run(task_id, kind, params):
                 if legacy.is_task_stopped():
                     state = "stopped"
                 elif fatal:
-                    state = "failed"
+                    state = fatal_state or "failed"
                 elif not states and kind == "likes":
                     state = "no_updates"
                 elif kind == "tracking" and states and all(s == "not_due" for s in states):
@@ -639,8 +825,17 @@ def run(task_id, kind, params):
                 else:
                     state = "partial"
                 log(f"任务 #{task_id} · {DETAILS[state]}")
-                conn.execute("UPDATE ks_task SET state=?,ended_at=?,error=?,log=? WHERE id=?",
-                             (state, now(), fatal, PROGRESS["log"], task_id))
+                if state in {"complete", "no_updates", "nothing_due"}:
+                    conn.execute("""UPDATE ks_task SET state=?,ended_at=?,error=?,log=?,
+                                 checkpoint_input_id=NULL,checkpoint_position=NULL,
+                                 checkpoint_index=NULL,checkpoint_state=NULL,checkpoint_updated_at=?
+                                 WHERE id=?""", (state, now(), fatal, PROGRESS["log"], now(), task_id))
+                else:
+                    conn.execute("""UPDATE ks_task SET state=?,ended_at=?,error=?,log=?,
+                                 checkpoint_state=CASE WHEN checkpoint_input_id IS NOT NULL
+                                 THEN 'blocked' ELSE checkpoint_state END,
+                                 checkpoint_updated_at=? WHERE id=?""",
+                                 (state, now(), fatal, PROGRESS["log"], now(), task_id))
             cleanup()
         finally:
             LOCK.release()

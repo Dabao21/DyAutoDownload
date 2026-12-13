@@ -29,7 +29,9 @@ CREATE TABLE IF NOT EXISTS ks_unavailable (
 CREATE TABLE IF NOT EXISTS ks_excluded (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ks_task (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, params TEXT NOT NULL,
-    state TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, error TEXT, log TEXT NOT NULL DEFAULT ''
+    state TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT, error TEXT, log TEXT NOT NULL DEFAULT '',
+    checkpoint_input_id TEXT, checkpoint_position INTEGER, checkpoint_index INTEGER,
+    checkpoint_state TEXT, checkpoint_updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS ks_task_author (
     task_id INTEGER NOT NULL, input_id TEXT NOT NULL, author_id TEXT,
@@ -91,7 +93,9 @@ def init(recover=False):
     with db() as conn:
         conn.executescript(SCHEMA)
         for table, columns in (
-            ("ks_task", {"log": "TEXT NOT NULL DEFAULT ''"}),
+            ("ks_task", {"log": "TEXT NOT NULL DEFAULT ''", "checkpoint_input_id": "TEXT",
+                          "checkpoint_position": "INTEGER", "checkpoint_index": "INTEGER",
+                          "checkpoint_state": "TEXT", "checkpoint_updated_at": "TEXT"}),
             ("ks_identity", {"last_scan_started_at": "TEXT"}),
             ("ks_task_author", {"profile_id": "TEXT", "scan_started_at": "TEXT"}),
         ):

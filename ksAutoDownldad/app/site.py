@@ -25,6 +25,10 @@ class SiteError(Exception):
     pass
 
 
+class BrowserDisconnected(SiteError):
+    """The Playwright driver or its browser connection is no longer usable."""
+
+
 class Missing(SiteError):
     pass
 
@@ -49,6 +53,33 @@ def pause(seconds):
     while time.monotonic() < end:
         check_stop()
         time.sleep(min(0.25, max(0, end - time.monotonic())))
+
+
+_BROWSER_DISCONNECT_MARKERS = (
+    "connection closed while reading from the driver",
+    "target page, context or browser has been closed",
+    "browser has been closed",
+    "target closed",
+    "browser.new_page: browser has been closed",
+)
+
+
+def is_browser_disconnect(exc):
+    text = str(exc).lower()
+    return any(marker in text for marker in _BROWSER_DISCONNECT_MARKERS)
+
+
+def raise_browser_disconnect(operation, exc):
+    if is_browser_disconnect(exc):
+        raise BrowserDisconnected(f"{operation} · 浏览器连接已断开 · {exc}") from exc
+    raise exc
+
+
+def login_required(page, operation):
+    try:
+        return check_login_status(page)
+    except Exception as exc:
+        raise_browser_disconnect(operation, exc)
 
 
 @contextmanager
@@ -99,12 +130,12 @@ def session(port=9222, log=print, headless=False):
             login.wait_for_timeout(2000)
         page = None
         try:
-            if check_login_status(login):
+            if login_required(login, "检查快手登录状态失败"):
                 if headless and not port:
                     raise SiteError("无头浏览器需要已有登录 Cookie")
                 log("等待登录，请在快手专用 Chrome 窗口登录")
                 login.bring_to_front()
-            while check_login_status(login):
+            while login_required(login, "检查快手登录状态失败"):
                 check_stop()
                 login.wait_for_timeout(1000)
             log("快手登录已就绪")
@@ -124,19 +155,25 @@ class Site:
 
     def navigate(self, path, delay=1500):
         check_stop()
-        response = self.page.goto(ORIGIN + path, wait_until="domcontentloaded", timeout=30000)
-        self.page.wait_for_timeout(delay)
+        try:
+            response = self.page.goto(ORIGIN + path, wait_until="domcontentloaded", timeout=30000)
+            self.page.wait_for_timeout(delay)
+        except Exception as exc:
+            raise_browser_disconnect(f"打开 {path} 失败", exc)
         return response
 
     def public_page(self, route, author_id, cursor="", missing_profile=False):
         check_stop()
         query = urlencode({"principalId": author_id, "privacy": route, "count": 30 if route == "public" else 12,
                            "hasMore": "true", "pcursor": cursor})
-        result = self.page.evaluate("""async (url) => {
-            const response = await fetch(url, {credentials: 'include', signal: AbortSignal.timeout(25000)});
-            if (!response.ok) return {http: response.status};
-            return await response.json();
-        }""", f"/live_api/profile/{route}?{query}")
+        try:
+            result = self.page.evaluate("""async (url) => {
+                const response = await fetch(url, {credentials: 'include', signal: AbortSignal.timeout(25000)});
+                if (!response.ok) return {http: response.status};
+                return await response.json();
+            }""", f"/live_api/profile/{route}?{query}")
+        except Exception as exc:
+            raise_browser_disconnect(f"读取 {author_id} 的作品列表失败", exc)
         data = result.get("data") or {} if isinstance(result, dict) else {}
         if route == "public" and missing_profile and data.get("result") == 22 and data.get("list") == []:
             raise Missing("主页只显示空档案，且作品接口返回主页不可用（22）")
@@ -154,13 +191,16 @@ class Site:
     def profile(self, profile_id):
         self.log(f"正在打开博主主页 {profile_id}")
         response = self.navigate(f"/profile/{profile_id}")
-        body = self.page.locator("body").inner_text(timeout=10000)
+        try:
+            body = self.page.locator("body").inner_text(timeout=10000)
+        except Exception as exc:
+            raise_browser_disconnect(f"读取 {profile_id} 主页失败", exc)
         if (response and response.status == 404) or any(
             line.strip() in {"用户不存在", "该用户不存在", "该页面不存在", "账号已注销", "该账号已注销"}
             for line in body.splitlines()
         ):
             raise Missing("快手明确显示该主页不存在")
-        if check_login_status(self.page):
+        if login_required(self.page, f"检查 {profile_id} 登录状态失败"):
             raise SiteError("快手登录已失效或主页未加载")
         empty_shell = re.search(r"(?m)^0\s*粉丝\s*0\s*关注\s*0\s*作品(?:\s|$)", body) and "没有作品" in body
         self.log(f"{profile_id} · 正在读取作品列表第 1 页")
@@ -176,25 +216,28 @@ class Site:
     def search(self, numeric, known_name=""):
         self.log(f"正在搜索数字 ID {numeric} 对应的主页")
         self.navigate("/search?" + urlencode({"keyword": numeric}), delay=3000)
-        if check_login_status(self.page):
+        if login_required(self.page, "检查快手登录状态失败"):
             raise SiteError("快手登录已失效或搜索未加载")
-        result = self.page.evaluate(r"""(numeric) => {
-            const candidates = {};
-            for (const a of document.querySelectorAll('a[href*="/profile/"]')) {
-                const path = new URL(a.href).pathname.match(/^\/profile\/([A-Za-z0-9_-]+)\/?$/);
-                if (!path || !a.getClientRects().length) continue;
-                const card = a.closest('.section-list-authors .profile-card,[class*="search-user"],[class*="user-item"],[class*="UserItem"]');
-                if (!card) continue;
-                const name = (card.querySelector('.intro')?.innerText || '').trim();
-                const text = (card.innerText || '').trim().slice(0, 400);
-                const exact = new RegExp('(?:快手号|快手ID|用户ID|用户号)\\s*[：:]?\\s*' + numeric + '(?![0-9A-Za-z_-])', 'i').test(text);
-                const old = candidates[path[1]];
-                if (!old || exact) candidates[path[1]] = {id: path[1], label: text, name, exact};
-            }
-            const empty = document.body.innerText.split('\n').some(s =>
-                /^(未找到相关用户|没有找到相关用户|暂无搜索结果|未找到相关结果|暂无相关结果|没有搜索到相关内容)[。！!]?$/.test(s.trim()));
-            return {candidates: Object.values(candidates), empty};
-        }""", numeric)
+        try:
+            result = self.page.evaluate(r"""(numeric) => {
+                const candidates = {};
+                for (const a of document.querySelectorAll('a[href*="/profile/"]')) {
+                    const path = new URL(a.href).pathname.match(/^\/profile\/([A-Za-z0-9_-]+)\/?$/);
+                    if (!path || !a.getClientRects().length) continue;
+                    const card = a.closest('.section-list-authors .profile-card,[class*="search-user"],[class*="user-item"],[class*="UserItem"]');
+                    if (!card) continue;
+                    const name = (card.querySelector('.intro')?.innerText || '').trim();
+                    const text = (card.innerText || '').trim().slice(0, 400);
+                    const exact = new RegExp('(?:快手号|快手ID|用户ID|用户号)\\s*[：:]?\\s*' + numeric + '(?![0-9A-Za-z_-])', 'i').test(text);
+                    const old = candidates[path[1]];
+                    if (!old || exact) candidates[path[1]] = {id: path[1], label: text, name, exact};
+                }
+                const empty = document.body.innerText.split('\n').some(s =>
+                    /^(未找到相关用户|没有找到相关用户|暂无搜索结果|未找到相关结果|暂无相关结果|没有搜索到相关内容)[。！!]?$/.test(s.trim()));
+                return {candidates: Object.values(candidates), empty};
+            }""", numeric)
+        except Exception as exc:
+            raise_browser_disconnect(f"搜索数字 ID {numeric} 失败", exc)
         exact = [c for c in result["candidates"] if c["exact"] and not is_numeric(c["id"])]
         if len(exact) == 1:
             return exact[0]["id"]
@@ -224,6 +267,8 @@ class Site:
                 try:
                     data = self.public_page(route, author_id, cursor)
                 except Stopped:
+                    raise
+                except BrowserDisconnected:
                     raise
                 except SiteError as exc:
                     raise SiteError(f"{label}第 {page_number} 页读取失败 · {exc}") from exc

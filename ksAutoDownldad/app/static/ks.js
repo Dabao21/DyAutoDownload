@@ -93,7 +93,9 @@
     const button = event.target.closest("button");
     if (!button) return;
     if (button.hasAttribute("data-refresh")) {
-      const grid = button.closest("article").querySelector(".media-grid");
+      const card = button.closest("article, .task-row");
+      const grid = card?.querySelector(".media-grid");
+      if (!grid) return;
       pendingPreviews.delete(grid);
       pendingPreviews.set(grid, true);
       queuePreviews();
@@ -105,6 +107,7 @@
     }
     if (button.dataset.action) {
       event.preventDefault();
+      if (button.dataset.confirm && !window.confirm(button.dataset.confirm)) return;
       try {
         const result = await api(button.dataset.action, {method: "POST", headers: {"Content-Type":"application/json"},
           body: JSON.stringify(JSON.parse(button.dataset.payload || "{}"))});
@@ -133,10 +136,13 @@
   }
 
   async function loadPreviews(grid) {
-    const refresh = grid.closest("article").querySelector("[data-refresh]");
+    const card = grid.closest("article, .task-row");
+    const refresh = card?.querySelector("[data-refresh]");
+    if (!refresh) return;
     refresh.disabled = true;
     try {
       const query = new URLSearchParams();
+      if (grid.dataset.limit) query.set("limit", grid.dataset.limit);
       grid.querySelectorAll("button").forEach(button => query.append("skip", button.title));
       const response = await api("/api/library/previews/" + encodeURIComponent(grid.dataset.author) + "?" + query);
       const tiles = document.createDocumentFragment();
@@ -221,6 +227,20 @@
     } catch(error) { message(error.message,true); }
   });
 
+  const likes = document.getElementById("likes-form");
+  if (likes) {
+    const scope = likes.elements.likes_scope;
+    const count = likes.querySelector("[data-likes-count]");
+    const range = likes.querySelector("[data-likes-range]");
+    const syncScope = () => {
+      const firstN = scope.value === "first_n";
+      count.hidden = likes.elements.count.disabled = !firstN;
+      range.hidden = likes.elements.start.disabled = likes.elements.end.disabled = firstN;
+    };
+    scope.addEventListener("change", syncScope);
+    syncScope();
+  }
+
   const recall = document.getElementById("recall-form");
   recall?.addEventListener("submit", event => {
     event.preventDefault();
@@ -294,6 +314,7 @@
     if (select.matches('select[name="mode"]')) {
       const form = select.closest("form");
       form.querySelectorAll("[data-mode]").forEach(label => label.hidden = label.dataset.mode !== select.value);
+      form.elements.days.disabled = select.value !== "recent";
     }
 
   });

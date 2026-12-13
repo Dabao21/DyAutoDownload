@@ -131,6 +131,7 @@ def open_folder(folder):
 def task_author_rows(conn, task_id, *, details):
     rows = [dict(row) for row in conn.execute("""
         SELECT r.*,a.folder_path,i.profile_id AS current_profile,
+               CASE WHEN a.id IS NOT NULL THEN 1 ELSE 0 END AS author_exists,
                (SELECT group_concat(al.id, ', ') FROM ks_alias al
                 WHERE al.author_id=a.id AND al.kind='numeric') AS original_ids,
                (SELECT COUNT(*) FROM ks_task_work w
@@ -385,18 +386,22 @@ def register(app):
                         groups.setdefault(key, []).append((index, entry.name, suffix in legacy.VIDEO_EXTS))
             except OSError:
                 continue
+        try:
+            limit = max(1, min(15, int(request.args.get("limit", 9))))
+        except (TypeError, ValueError):
+            limit = 9
         skip = set(request.args.getlist("skip"))
         preferred, others = [], []
         for group in groups.values():
             fresh = [item for item in group if item[1] not in skip]
             (preferred if fresh else others).append(fresh or group)
-        selected = random.sample(preferred, min(9, len(preferred)))
-        selected.extend(random.sample(others, min(9 - len(selected), len(others))))
+        selected = random.sample(preferred, min(limit, len(preferred)))
+        selected.extend(random.sample(others, min(limit - len(selected), len(others))))
         files = [random.choice(group) for group in selected]
-        if len(files) < 9:
+        if len(files) < limit:
             chosen = set(files)
             pool = [item for group in groups.values() for item in group if item not in chosen]
-            files.extend(random.sample(pool, min(9 - len(files), len(pool))))
+            files.extend(random.sample(pool, min(limit - len(files), len(pool))))
         return jsonify(items=[
             {"name": name, "video": video,
              "url": url_for("ks_media", author_id=author_id, filename=name, archive=index),
@@ -511,10 +516,17 @@ def register(app):
                   "preview": bool(data.get("preview")), "entries": []}
         if kind == "likes":
             my_id = parse_id(data.get("my_id", ""))
-            start = config_int(data, "start", 1, 1, 1000000)
-            end = config_int(data, "end", 10, start, 1000000)
+            scope = data.get("likes_scope")
+            if scope == "first_n":
+                start, end, first_n = 1, config_int(data, "count", 5, 1, 1000000), True
+            elif scope in (None, "range"):
+                start = config_int(data, "start", 1, 1, 1000000)
+                end = config_int(data, "end", 10, start, 1000000)
+                first_n = scope is None and bool(data.get("first_n"))
+            else:
+                raise ValueError("请选择喜欢列表提取方式")
             legacy.set_config("my_profile_id", my_id)
-            params.update(my_id=my_id,start=start,end=end,first_n=bool(data.get("first_n")),
+            params.update(my_id=my_id,start=start,end=end,first_n=first_n,
                           download=bool(data.get("download")),favorite=bool(data.get("favorite")))
         elif kind == "tracking":
             params["entries"] = tracking_batch(data)
@@ -563,7 +575,9 @@ def register(app):
                 abort(404)
             rows = task_author_rows(conn, task_id, details=job["state"] != "running")
         can_restart = job["kind"] != "tracking" or bool(json.loads(job["params"]).get("tracking_scope"))
-        return render_template("ks_task.html", job=job, rows=rows, states=tasks.DETAILS, can_restart=can_restart)
+        can_continue = tasks.continuation_info(task_id) is not None
+        return render_template("ks_task.html", job=job, rows=rows, states=tasks.DETAILS,
+                               can_restart=can_restart, can_continue=can_continue)
 
     @app.get("/api/library/tasks/<int:task_id>/authors")
     def ks_task_authors(task_id):
@@ -614,6 +628,28 @@ def register(app):
         if not task:
             abort(404)
         params = json.loads(task["params"])
+        if action == "delete_author":
+            if tasks.LOCK.locked():
+                raise ValueError("请等当前任务结束后再删除博主记录")
+            author_id = row.get("author_id")
+            with db() as conn:
+                if not author_id:
+                    author_id = identities(conn, data.get("id"))[0]
+                if not get(conn, "SELECT id FROM authors WHERE id=?", (author_id,)):
+                    return jsonify(ok=True, message="博主资料库记录已不存在，任务记录已保留")
+                conn.execute("""DELETE FROM ks_media WHERE work_id IN
+                             (SELECT work_id FROM works WHERE author_id=?)""", (author_id,))
+                conn.execute("DELETE FROM works WHERE author_id=?", (author_id,))
+                for table in ("ks_alias", "ks_identity", "ks_archive", "ks_author_category",
+                              "ks_author_collection", "ks_author_rating", "ks_manual"):
+                    conn.execute(f"DELETE FROM {table} WHERE author_id=?", (author_id,))
+                conn.execute("UPDATE ks_unavailable SET author_id=NULL WHERE author_id=?", (author_id,))
+                conn.execute("DELETE FROM authors WHERE id=?", (author_id,))
+            return jsonify(ok=True, message="已删除博主资料库记录，任务记录和本地文件均保留")
+        if action == "continue":
+            if task["state"] == "running":
+                raise ValueError("任务正在运行")
+            return job_link(tasks.continue_task(task_id))
         if action == "restart":
             if task["kind"] == "tracking" and not params.get("tracking_scope"):
                 raise ValueError("请从博主列表重新选择追更范围和数量")

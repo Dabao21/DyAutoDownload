@@ -14,6 +14,20 @@
   <div class="row"><button data-action="{{ url_for('ks_task_open_folder',task_id=job.id,input_id=row.input_id) }}">打开博主文件夹</button>
     <span class="muted">{{ row.folder }}</span></div>
   {% endif %}
+  {% if row.author_exists %}
+  <div class="media-grid task-media-grid" data-author="{{ row.author_id }}" data-limit="4">
+    <span class="muted">正在准备预览</span>
+  </div>
+  <div class="row task-author-actions">
+    <button data-refresh>换一批</button>
+    {% if job.state != 'running' %}
+    <button data-action="{{ endpoint }}" data-payload='{{ {"action":"delete_author","id":row.input_id}|tojson }}'
+            data-reload data-confirm="删除这个博主的资料库记录？任务卡片和本地文件会保留。">删除博主资料库记录</button>
+    {% endif %}
+  </div>
+  {% elif row.author_id %}
+  <p class="muted">该博主的资料库记录已删除，任务记录仍保留。</p>
+  {% endif %}
   {% if row.found or row.target or row.pending %}
   <p>范围内 {{ row.found }} 条 · 当轮完成 {{ row.completed }}/{{ row.target }} 条 · 当前待续传 {{ row.pending }} 条</p>
   {% endif %}
