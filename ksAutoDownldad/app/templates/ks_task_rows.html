@@ -28,6 +28,17 @@
   {% elif row.author_id %}
   <p class="muted">该博主的资料库记录已删除，任务记录仍保留。</p>
   {% endif %}
+  <div class="row task-author-actions">
+    <button data-action="{{ endpoint }}"
+            data-payload='{{ {"action":"task_tracking","id":row.input_id}|tojson }}'
+            data-reload {{ 'disabled' if row.tracking == 'track' }}>
+      {{ '已加入追更' if row.tracking == 'track' else '加入追更' }}
+    </button>
+    <button data-action="{{ endpoint }}"
+            data-payload='{{ {"action":"task_favorite","id":row.input_id}|tojson }}' data-reload>
+      {{ '取消特别喜欢' if row.favorite else '设为特别喜欢' }}
+    </button>
+  </div>
   {% if row.found or row.target or row.pending %}
   <p>范围内 {{ row.found }} 条 · 当轮完成 {{ row.completed }}/{{ row.target }} 条 · 当前待续传 {{ row.pending }} 条</p>
   {% endif %}

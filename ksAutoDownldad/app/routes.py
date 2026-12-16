@@ -18,7 +18,7 @@ from flask import Response, abort, jsonify, redirect, render_template, request, 
 
 from . import manager as legacy, tasks
 from .library import (archive_paths, archive_root, db, excluded, folder_candidates, get, identities,
-                      is_numeric, merge_archives, parse_id, unavailable)
+                      is_numeric, merge_archives, parse_id, register as register_author, unavailable)
 
 PAGE_SIZE = 50
 LIBRARY_ORDER = " ORDER BY a.favorite DESC,a.downloaded_count DESC,a.id"
@@ -131,6 +131,7 @@ def open_folder(folder):
 def task_author_rows(conn, task_id, *, details):
     rows = [dict(row) for row in conn.execute("""
         SELECT r.*,a.folder_path,i.profile_id AS current_profile,
+               COALESCE(i.tracking,'undecided') AS tracking,COALESCE(a.favorite,0) AS favorite,
                CASE WHEN a.id IS NOT NULL THEN 1 ELSE 0 END AS author_exists,
                (SELECT group_concat(al.id, ', ') FROM ks_alias al
                 WHERE al.author_id=a.id AND al.kind='numeric') AS original_ids,
@@ -140,7 +141,8 @@ def task_author_rows(conn, task_id, *, details):
         LEFT JOIN ks_alias input ON input.id=r.input_id
         LEFT JOIN authors a ON a.id=COALESCE(r.author_id,input.author_id,r.input_id)
         LEFT JOIN ks_identity i ON i.author_id=a.id
-        WHERE r.task_id=? ORDER BY COALESCE(r.position,r.rowid)
+        WHERE r.task_id=? AND r.state<>'skipped'
+        ORDER BY COALESCE(r.position,r.rowid)
     """, (task_id,))]
     for row in rows:
         row["folder"] = row["folder"] or row["folder_path"]
@@ -620,7 +622,7 @@ def register(app):
                 raise ValueError("该任务当前不在运行")
             tasks.request_pause(action == "pause")
             return jsonify(ok=True, message="已请求暂停" if action == "pause" else "任务已继续")
-        if tasks.LOCK.locked():
+        if tasks.LOCK.locked() and action not in {"task_tracking", "task_favorite"}:
             raise ValueError("请等当前任务结束")
         with db() as conn:
             task = get(conn, "SELECT * FROM ks_task WHERE id=?", (task_id,))
@@ -679,6 +681,20 @@ def register(app):
         if not row:
             abort(404)
         aid = row["author_id"] or row["input_id"]
+        if action in {"task_tracking", "task_favorite"}:
+            with db() as conn:
+                aid, _, identity, author = identities(conn, aid)
+                favorite = bool(author.get("favorite"))
+            register_author(row["input_id"], aid, row.get("profile_id") or identity.get("profile_id"),
+                            row.get("name") or author.get("name") or "")
+            if action == "task_tracking":
+                with db() as conn:
+                    conn.execute("INSERT INTO ks_identity(author_id,tracking) VALUES (?,'track') "
+                                 "ON CONFLICT(author_id) DO UPDATE SET tracking='track'", (aid,))
+                return jsonify(ok=True, message="已加入追更")
+            favorite = not favorite
+            legacy.set_favorite(aid, favorite)
+            return jsonify(ok=True, message="已设为特别喜欢" if favorite else "已取消特别喜欢")
         if action == "manual":
             note = str(data.get("note", "")).strip()
             if not note:
