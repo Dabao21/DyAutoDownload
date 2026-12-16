@@ -3,6 +3,7 @@
 import os
 import random
 import re
+import signal
 import shutil
 import subprocess
 import time
@@ -82,23 +83,143 @@ def login_required(page, operation):
         raise_browser_disconnect(operation, exc)
 
 
+def connect_cdp(playwright, port, log):
+    """Connect to Chrome, restarting a stuck dedicated debug process when needed."""
+    endpoint = f"http://127.0.0.1:{port}"
+    last_error = None
+    for attempt in range(1, 3):
+        try:
+            return playwright.chromium.connect_over_cdp(endpoint, timeout=20000)
+        except Exception as exc:
+            last_error = exc
+            if attempt == 2:
+                break
+            log(f"Chrome 调试端口 {port} 暂时没有返回浏览器上下文，2 秒后重试（{attempt}/2）")
+            pause(2)
+    log(f"Chrome 调试端口 {port} 已连接但浏览器无响应，准备重启调试 Chrome")
+    if not restart_debug_chrome(port, log):
+        raise BrowserDisconnected(
+            f"连接 Chrome 调试端口 {port} 失败，且没有找到可安全重启的调试 Chrome 进程：{last_error}"
+        ) from last_error
+    for attempt in range(1, 4):
+        try:
+            return playwright.chromium.connect_over_cdp(endpoint, timeout=30000)
+        except Exception as exc:
+            last_error = exc
+            if attempt < 3:
+                pause(2)
+    raise BrowserDisconnected(f"调试 Chrome 重启后仍无法连接端口 {port}：{last_error}") from last_error
+
+
+def _debug_chrome_processes(port):
+    """Find only Chrome parents explicitly started with this debugging port."""
+    marker = f"--remote-debugging-port={port}"
+    if os.name == "nt":
+        command = ["powershell", "-NoProfile", "-Command",
+                   "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                   "Select-Object ProcessId,CommandLine | ConvertTo-Csv -NoTypeInformation"]
+        try:
+            output = subprocess.run(command, capture_output=True, text=True, timeout=10,
+                                    check=True).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return [(int(parts[0].strip('"')), parts[1].strip('"')) for parts in
+                (line.split('","', 1) for line in output[1:] if '","' in line)
+                if marker in parts[1] and "--type=" not in parts[1]]
+    try:
+        output = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
+                                text=True, timeout=10, check=True).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    processes = []
+    for line in output:
+        match = re.match(r"\s*(\d+)\s+(.+)$", line)
+        if match and marker in match.group(2) and "--type=" not in match.group(2):
+            processes.append((int(match.group(1)), match.group(2)))
+    return processes
+
+
+def restart_debug_chrome(port, log):
+    """Restart only the dedicated Chrome process that owns the requested CDP port."""
+    processes = _debug_chrome_processes(port)
+    if not processes:
+        return False
+    for pid, _ in processes:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            log(f"无法结束调试 Chrome（PID {pid}）：{exc}")
+            return False
+    for _ in range(40):
+        if not legacy.is_port_open(port):
+            break
+        pause(0.25)
+    if legacy.is_port_open(port):
+        for pid, _ in processes:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+        for _ in range(20):
+            if not legacy.is_port_open(port):
+                break
+            pause(0.25)
+    if legacy.is_port_open(port):
+        return False
+    chrome = _chrome_executable()
+    profile = _process_profile(processes) or _chrome_profile()
+    if not chrome:
+        return False
+    profile.mkdir(parents=True, exist_ok=True)
+    options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        options["creationflags"] = 0x00000008
+    else:
+        options["start_new_session"] = True
+    subprocess.Popen([chrome, f"--remote-debugging-port={port}", f"--user-data-dir={profile}"], **options)
+    log(f"已重启调试 Chrome（端口 {port}）")
+    for _ in range(60):
+        if legacy.is_port_open(port):
+            return True
+        pause(0.25)
+    return False
+
+
+def _chrome_profile():
+    default = (legacy.CHROME_DEBUG_USER_DATA if os.name == "nt" else
+               str(Path.home() / ".ks-auto-download" / "chrome"))
+    return Path(os.getenv("KS_CHROME_PROFILE", default)).expanduser()
+
+
+def _process_profile(processes):
+    for _, command in processes:
+        match = re.search(r"--user-data-dir=(?:\"([^\"]+)\"|([^\s]+))", command)
+        if match:
+            return Path(match.group(1) or match.group(2)).expanduser()
+    return None
+
+
+def _chrome_executable():
+    candidates = [os.getenv("KS_CHROME"), shutil.which("google-chrome"),
+                  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+    if os.name == "nt":
+        candidates.extend([legacy.CHROME_PATH, str(Path(os.getenv("LOCALAPPDATA", "")) /
+                          "Google/Chrome/Application/chrome.exe")])
+    return next((str(candidate) for candidate in candidates if candidate and Path(candidate).is_file()), None)
+
+
 @contextmanager
 def session(port=9222, log=print, headless=False):
     with sync_playwright() as p:
         browser = None
         if port:
             if not legacy.is_port_open(port):
-                candidates = [os.getenv("KS_CHROME"), shutil.which("google-chrome"),
-                              "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
-                if os.name == "nt":
-                    candidates.extend([legacy.CHROME_PATH, str(Path(os.getenv("LOCALAPPDATA", "")) /
-                                      "Google/Chrome/Application/chrome.exe")])
-                chrome = next((str(c) for c in candidates if c and Path(c).is_file()), None)
+                chrome = _chrome_executable()
                 if not chrome:
                     raise SiteError("找不到 Google Chrome，可通过 KS_CHROME 指定可执行文件")
-                default = (legacy.CHROME_DEBUG_USER_DATA if os.name == "nt" else
-                           str(Path.home() / ".ks-auto-download" / "chrome"))
-                profile = Path(os.getenv("KS_CHROME_PROFILE", default)).expanduser()
+                profile = _chrome_profile()
                 profile.mkdir(parents=True, exist_ok=True)
                 launch_args = [chrome, f"--remote-debugging-port={port}", f"--user-data-dir={profile}"]
                 process_options = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
@@ -113,7 +234,7 @@ def session(port=9222, log=print, headless=False):
                         break
                     pause(0.25)
             log(f"正在连接 Chrome 调试端口 {port}")
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=10000)
+            browser = connect_cdp(p, port, log)
             context = browser.contexts[0] if browser.contexts else browser.new_context()
         else:
             browser = p.chromium.launch(channel="chrome", headless=headless)
