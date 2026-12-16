@@ -115,7 +115,8 @@ def init_db():
         first_seen TEXT,
         folder_path TEXT,
         created_at TEXT,
-        need_confirm INTEGER DEFAULT 0
+        need_confirm INTEGER DEFAULT 0,
+        threshold_exempt INTEGER DEFAULT 0
     )""")
     c.execute("""CREATE TABLE IF NOT EXISTS works (
         aweme_id TEXT PRIMARY KEY,
@@ -306,7 +307,7 @@ def init_db():
     # 迁移：旧表加列
     c.execute("PRAGMA table_info(authors)")
     existing_cols = {row[1] for row in c.fetchall()}
-    for col in ("need_confirm", "photo_count", "video_count", "pending_work_count"):
+    for col in ("need_confirm", "photo_count", "video_count", "pending_work_count", "threshold_exempt"):
         if col not in existing_cols:
             c.execute(f"ALTER TABLE authors ADD COLUMN {col} INTEGER DEFAULT 0")
     if "last_extracted_at" not in existing_cols:
@@ -1175,6 +1176,20 @@ def clear_need_confirm(author_id):
     conn.close()
 
 
+def get_author_threshold_state(identifier):
+    """按 author_id、sec_uid 或抖音号寻找阈值状态。"""
+    if not identifier:
+        return None
+    conn = get_db()
+    row = conn.execute("""SELECT author_id, sec_uid, need_confirm, threshold_exempt, pending_work_count
+                          FROM authors
+                          WHERE author_id=? OR sec_uid=?
+                          LIMIT 1""",
+                       (str(identifier), str(identifier))).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
 def get_pending_authors():
     """获取所有待人工确认的博主"""
     conn = get_db()
@@ -1909,6 +1924,7 @@ def extract_liked_authors(page, start_idx, end_idx):
     seen_sec_uids = set()
     unique_authors = []
     excluded = likes_exclusion_keys()
+    pending_threshold_ids = get_pending_threshold_ids()
     for work in selected:
         author = work.get("authorInfo", {})
         sec_uid = author.get("secUid", "")
@@ -1916,6 +1932,8 @@ def extract_liked_authors(page, start_idx, end_idx):
             seen_sec_uids.add(sec_uid)
             if liked_author_is_excluded(author, excluded):
                 print(f"    ⏭️ 已设为不再从喜欢列表提取：{author.get('nickname') or sec_uid}")
+                continue
+            if liked_author_is_waiting_for_confirmation(author, pending_threshold_ids):
                 continue
             unique_authors.append({
                 "secUid": sec_uid,
@@ -1936,6 +1954,20 @@ def extract_liked_authors(page, start_idx, end_idx):
 
 def liked_author_is_excluded(author, excluded):
     return any(str(author.get(key) or "") in excluded for key in ("secUid", "uniqueId", "shortId"))
+
+
+def get_pending_threshold_ids():
+    conn = get_db()
+    rows = conn.execute("SELECT author_id,sec_uid FROM authors WHERE need_confirm=1 AND threshold_exempt=0").fetchall()
+    conn.close()
+    return {value for row in rows for value in row if value}
+
+
+def liked_author_is_waiting_for_confirmation(author, pending_ids):
+    if pending_ids.isdisjoint(str(author.get(key) or "") for key in ("secUid", "uniqueId", "shortId")):
+        return False
+    print(f"    ⏭️ {author.get('nickname') or author.get('secUid')} 已在待确认列表，跳过")
+    return True
 
 
 def extract_liked_new_authors(page, target_count, skip_days):
@@ -1967,6 +1999,7 @@ def extract_liked_new_authors(page, target_count, skip_days):
     skipped = 0
     excluded_count = 0
     excluded = likes_exclusion_keys()
+    pending_threshold_ids = get_pending_threshold_ids()
     no_new_rounds = 0
 
     page.wait_for_timeout(3000)
@@ -1995,6 +2028,9 @@ def extract_liked_new_authors(page, target_count, skip_days):
             if liked_author_is_excluded(author, excluded):
                 excluded_count += 1
                 print(f"    ⏭️ 已设为不再从喜欢列表提取：{author.get('nickname') or sec_uid}")
+                continue
+            if liked_author_is_waiting_for_confirmation(author, pending_threshold_ids):
+                skipped += 1
                 continue
 
             if is_recently_checked(sec_uid, skip_days, author.get("uniqueId", "")):
@@ -2042,7 +2078,7 @@ def extract_liked_new_authors(page, target_count, skip_days):
 
         result = extract_liked_works_from_page(page)
 
-    print(f"    👥 提取 {len(new_authors)} 个新博主 (扫描{scanned}个, 跳过{skipped}个已下载, 排除{excluded_count}个)")
+    print(f"    👥 提取 {len(new_authors)} 个新博主 (扫描{scanned}个, 跳过{skipped}个已下载或待确认, 排除{excluded_count}个)")
     for i, a in enumerate(new_authors, 1):
         print(f"       {i}. {a['nickname']} (来自: {a['fromDesc']})")
 
@@ -2051,6 +2087,7 @@ def extract_liked_new_authors(page, target_count, skip_days):
 
 def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
     all_user_data = []
+    explicit_threshold_ids = {str(item) for item in skip_threshold_ids}
 
     for user_idx, raw_id in enumerate(user_ids, 1):
         if CANCEL_EVENT.is_set():
@@ -2063,6 +2100,12 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
                 print(f"    ❌ 无法恢复浏览器标签: {exc}")
                 save_task_author_result(task_id, str(raw_id), "failed", error=str(exc))
                 continue
+        initial_state = get_author_threshold_state(raw_id)
+        explicitly_bypassed = str(raw_id) in explicit_threshold_ids
+        if (initial_state and initial_state["need_confirm"] and not initial_state["threshold_exempt"]
+                and not explicitly_bypassed and initial_state["author_id"] not in explicit_threshold_ids):
+            print(f"    ⏭️ {initial_state['author_id']} 已在待确认列表，跳过本次提取")
+            continue
         print(f"\n{'='*60}")
         print(f"🔍 [{user_idx}/{len(user_ids)}] 提取用户: {raw_id}")
         print(f"{'='*60}")
@@ -2128,6 +2171,9 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
 
         display_id = unique_id or short_id or raw_id
         record_author(display_id, nickname, actual_sec_uid, aweme_count)
+        threshold_state = get_author_threshold_state(display_id)
+        explicitly_bypassed = (display_id in explicit_threshold_ids or str(raw_id) in explicit_threshold_ids or
+                               bool(threshold_state and threshold_state["author_id"] in explicit_threshold_ids))
 
         # 增量时间门槛：跳过置顶后，倒序区遇到早于 last_checked 的作品即停止滚动
         last_checked = get_last_checked(display_id)
@@ -2145,7 +2191,8 @@ def run_extract(page, user_ids, task_id=None, skip_threshold_ids=()):
 
         # 阈值只比较归档基准时间后的作品数，不扣除已归档作品 ID。
         confirm_threshold = int(get_config("works_confirm_threshold", "500"))
-        threshold_bypassed = display_id in skip_threshold_ids or raw_id in skip_threshold_ids
+        threshold_bypassed = (explicitly_bypassed or
+                              bool(threshold_state and threshold_state["threshold_exempt"]))
         if len(works) > confirm_threshold and not threshold_bypassed:
             mark_need_confirm(display_id, len(works))
             print(f"    ⚠️ 基准时间后的作品数 {len(works)} > {confirm_threshold}，已标记待确认")

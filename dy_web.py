@@ -1609,24 +1609,84 @@ def api_permanently_delete_author(author_id):
 
 @app.route("/api/pending/<author_id>/download", methods=["POST"])
 def api_pending_download(author_id):
+    return start_pending_author_download([author_id])
+
+
+@app.route("/api/pending/download", methods=["POST"])
+def api_pending_download_selected():
+    author_ids = (request.get_json() or {}).get("author_ids")
+    if not isinstance(author_ids, list) or not author_ids:
+        return jsonify({"ok": False, "error": "请选择待确认博主"}), 400
+    return start_pending_author_download(author_ids)
+
+
+def start_pending_author_download(author_ids):
     if download_status["running"]:
-        return jsonify({"ok": False, "error": "已有任务在运行"})
-    dy_pipeline.clear_need_confirm(author_id)
-    uid = author_id
+        return jsonify({"ok": False, "error": "已有任务在运行"}), 409
+    author_ids = list(dict.fromkeys(str(author_id) for author_id in author_ids if author_id))
+    if not author_ids:
+        return jsonify({"ok": False, "error": "请选择待确认博主"}), 400
     conn = dy_pipeline.get_db()
-    row = conn.execute("SELECT sec_uid FROM authors WHERE author_id = ?", (author_id,)).fetchone()
+    rows = []
+    for start in range(0, len(author_ids), 500):
+        batch = author_ids[start:start + 500]
+        placeholders = ",".join("?" for _ in batch)
+        rows.extend(conn.execute(f"""SELECT author_id, sec_uid FROM authors
+                                    WHERE need_confirm=1 AND deleted_at IS NULL
+                                      AND author_id IN ({placeholders})""", batch).fetchall())
     conn.close()
-    if row and row["sec_uid"]:
-        uid = row["sec_uid"]
+    if len(rows) != len(author_ids):
+        return jsonify({"ok": False, "error": "部分博主已不在待确认列表，请刷新后重试"}), 409
+    canonical_ids = [row["author_id"] for row in rows]
+    user_ids = [row["sec_uid"] or row["author_id"] for row in rows]
+    download_status.update({"running": True, "message": f"正在提取并下载 {len(canonical_ids)} 位待确认博主...",
+                            "start_time": datetime.now().isoformat(), "author_count": len(canonical_ids), "log": ""})
     thread = threading.Thread(
         target=run_auto_background,
-        args=({"user_ids": [uid], "workers": DEFAULT_WORKERS,
-               "skip_threshold_ids": [author_id],
-               "_msg": f"正在下载 {author_id}...", "_count": 1},),
+        args=({"user_ids": user_ids, "workers": DEFAULT_WORKERS,
+               "skip_threshold_ids": canonical_ids,
+               "_msg": f"正在下载 {len(canonical_ids)} 位待确认博主...", "_count": len(canonical_ids)},),
         daemon=True,
     )
-    thread.start()
-    return jsonify({"ok": True, "message": f"开始下载 {author_id}"})
+    try:
+        thread.start()
+    except Exception as exc:
+        download_status.update({"running": False, "message": f"❌ 无法启动待确认任务: {exc}"})
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    conn = dy_pipeline.get_db()
+    conn.executemany("UPDATE authors SET need_confirm=0,pending_work_count=0 WHERE author_id=?",
+                     [(author_id,) for author_id in canonical_ids])
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "message": f"开始提取并下载 {len(canonical_ids)} 位博主"})
+
+
+@app.route("/api/pending/threshold-exempt", methods=["POST"])
+def api_pending_threshold_exempt():
+    author_ids = (request.get_json() or {}).get("author_ids")
+    if not isinstance(author_ids, list) or not author_ids:
+        return jsonify({"ok": False, "error": "请选择待确认博主"}), 400
+    author_ids = list(dict.fromkeys(str(author_id) for author_id in author_ids if author_id))
+    if not author_ids:
+        return jsonify({"ok": False, "error": "请选择待确认博主"}), 400
+    conn = dy_pipeline.get_db()
+    rows = []
+    batches = [author_ids[start:start + 500] for start in range(0, len(author_ids), 500)]
+    for batch in batches:
+        placeholders = ",".join("?" for _ in batch)
+        rows.extend(conn.execute(f"""SELECT author_id FROM authors
+                                    WHERE need_confirm=1 AND deleted_at IS NULL
+                                      AND author_id IN ({placeholders})""", batch).fetchall())
+    if len(rows) != len(author_ids):
+        conn.close()
+        return jsonify({"ok": False, "error": "部分博主已不在待确认列表，请刷新后重试"}), 409
+    for batch in batches:
+        placeholders = ",".join("?" for _ in batch)
+        conn.execute(f"""UPDATE authors SET threshold_exempt=1, need_confirm=0, pending_work_count=0
+                          WHERE author_id IN ({placeholders})""", batch)
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "message": f"已将 {len(author_ids)} 位博主加入不看阈值"})
 
 
 @app.route("/api/pending/<author_id>/ignore", methods=["POST"])
@@ -2741,47 +2801,75 @@ window.addEventListener('load', () => {{
 
 def render_pending(authors, threshold):
     if not authors:
-        rows_html = '<tr><td colspan="6" style="text-align:center;color:#888;padding:40px;">暂无待确认博主 ✅</td></tr>'
+        rows_html = '<tr><td colspan="7" style="text-align:center;color:#888;padding:40px;">暂无待确认博主 ✅</td></tr>'
     else:
         rows_html = ""
         for a in authors:
-            name = a["nickname"] or "(未知)"
+            name = html.escape(a["nickname"] or "(未知)")
+            author_id = html.escape(a["author_id"], quote=True)
             last = fmt_ts(a["last_checked"])
             first = fmt_ts(a["first_seen"])
             rows_html += f"""<tr>
-          <td><a href="/authors/{a['author_id']}" style="color:#00d4ff;">{a['author_id']}</a></td>
+          <td><input type="checkbox" class="pending-author" value="{author_id}" aria-label="选择{name}"></td>
+          <td><a href="/authors/{author_id}" style="color:#00d4ff;">{author_id}</a></td>
           <td>{name}</td>
           <td style="color:#f39c12;font-weight:bold;">{a['aweme_count']}</td>
           <td>{first}</td>
           <td>{last}</td>
           <td>
-            <button class="btn btn-primary btn-sm" onclick="dlAuthor('{a['author_id']}')">下载</button>
-            <button class="btn btn-danger btn-sm" onclick="ignoreAuthor('{a['author_id']}')">忽略</button>
+            <button class="btn btn-primary btn-sm" onclick="downloadAuthors(['{author_id}'])">提取并下载</button>
+            <button class="btn btn-danger btn-sm" onclick="ignoreAuthor('{author_id}')">忽略</button>
           </td>
         </tr>"""
 
     return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>待确认博主</title>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>待确认博主</title>
 <style>{CSS}</style></head><body>
 {nav_html()}
 <div class="container">
   <div class="card">
     <h3 style="margin-bottom:8px;color:#00d4ff;">待确认博主</h3>
-    <p style="color:#888;font-size:13px;margin-bottom:16px;">作品数 &gt; {threshold} 的博主不自动下载，在此人工确认。点「下载」触发下载，点「忽略」清除标记不下载。</p>
-    <table>
-      <thead><tr><th>博主ID</th><th>昵称</th><th>作品数</th><th>首次记录</th><th>最后检查</th><th>操作</th></tr></thead>
+    <p style="color:#888;font-size:13px;margin-bottom:16px;">超过作品数量阈值的博主会进入此列表，后续提取会自动跳过。选择「提取并下载」会本次忽略阈值；「加入不看阈值」会让后续喜欢列表提取该博主时永久忽略阈值。</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+      <label><input type="checkbox" id="select-all-pending" onchange="selectAllPending(this.checked)"> 全选</label>
+      <button class="btn btn-primary" type="button" onclick="downloadSelected()">提取并下载所选</button>
+      <button class="btn" type="button" onclick="exemptSelected()">加入不看阈值</button>
+    </div>
+    <div style="overflow-x:auto"><table>
+      <thead><tr><th>选择</th><th>博主ID</th><th>昵称</th><th>超阈值作品数</th><th>首次记录</th><th>最后检查</th><th>操作</th></tr></thead>
       <tbody>{rows_html}</tbody>
-    </table>
+    </table></div>
   </div>
 </div>
 <script>
-function dlAuthor(id) {{
-  if (!confirm('确认下载博主 ' + id + ' 的全部作品？\\n（会先清除待确认标记，然后后台下载）')) return;
-  fetch('/api/pending/' + encodeURIComponent(id) + '/download', {{method: 'POST'}})
-    .then(r => r.json()).then(data => {{
-      if (data.ok) {{ alert('✅ 已开始下载 ' + id); location.reload(); }}
-      else {{ alert('❌ ' + (data.error || '启动失败')); }}
-    }});
+function selectAllPending(checked) {{
+  document.querySelectorAll('.pending-author').forEach(input => input.checked = checked);
+}}
+function selectedPendingAuthors() {{
+  return [...document.querySelectorAll('.pending-author:checked')].map(input => input.value);
+}}
+function downloadSelected() {{
+  const ids = selectedPendingAuthors();
+  if (!ids.length) return alert('请先选择待确认博主');
+  downloadAuthors(ids);
+}}
+async function downloadAuthors(ids) {{
+  if (!confirm('开始提取并下载所选 ' + ids.length + ' 位博主？本次会跳过作品数量阈值检查。')) return;
+  const response = await fetch('/api/pending/download', {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{author_ids:ids}})}});
+  const result = await response.json();
+  if (!response.ok) return alert(result.error || '启动失败');
+  alert(result.message);
+  location.reload();
+}}
+async function exemptSelected() {{
+  const ids = selectedPendingAuthors();
+  if (!ids.length) return alert('请先选择待确认博主');
+  if (!confirm('将所选 ' + ids.length + ' 位博主加入“不看阈值”？后续喜欢列表提取会继续提取他们，不再进入待确认。')) return;
+  const response = await fetch('/api/pending/threshold-exempt', {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{author_ids:ids}})}});
+  const result = await response.json();
+  if (!response.ok) return alert(result.error || '设置失败');
+  alert(result.message);
+  location.reload();
 }}
 function ignoreAuthor(id) {{
   if (!confirm('忽略博主 ' + id + '？（清除待确认标记，不下载）')) return;
@@ -3135,6 +3223,8 @@ def render_task_center():
 .task-previews:not(:has(.preview-tile)) { display:block; }
 .task-previews .preview-tile { width:100%; height:auto; aspect-ratio:3/4; }
 .task-author-media { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+.task-author-controls { display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin-top:10px; }
+.task-author-categories { display:flex; flex-wrap:wrap; gap:5px; width:100%; color:#d6e2f1; font-size:13px; }
 .task-author-card a, .task-detail a { color:#81e1ff; }
 .task-detail details { margin:12px 0; }
 .task-detail summary { cursor:pointer; color:#81e1ff; }
@@ -3163,6 +3253,8 @@ const types = {likes:'喜欢列表', ids:'指定博主', retry_pending:'续传',
 let selectedTask = null;
 let detailVersion = 0;
 let detailStatus = null;
+let taskCategories = [];
+let taskCategoriesLoaded = false;
 function escapeTask(value) {
   const el = document.createElement('span');
   el.textContent = value ?? '';
@@ -3202,6 +3294,117 @@ function removeTaskCard(element) {
   if (box) authorPreviewObserver.unobserve(box);
   element.remove();
 }
+function cardOrganization(card) {
+  try { return JSON.parse(card.dataset.organization || '{"favorite":false,"categories":[]}'); }
+  catch (_) { return {favorite:false,categories:[]}; }
+}
+function renderTaskOrganization(card) {
+  const controls = card.querySelector('.task-author-controls');
+  if (!controls) return;
+  const state = cardOrganization(card);
+  controls.querySelector('[data-favorite]').checked = state.favorite;
+  const categoryBox = controls.querySelector('.task-author-categories');
+  categoryBox.replaceChildren();
+  for (const category of state.categories) {
+    const tag = document.createElement('span');
+    tag.textContent = category.name + ' ' + '★'.repeat(category.rating) + ' ';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn btn-sm';
+    remove.textContent = '×';
+    remove.title = '移除分类';
+    remove.onclick = () => saveTaskOrganization(card, {
+      ...cardOrganization(card),
+      categories: cardOrganization(card).categories.filter(item => item.category_id !== category.category_id)
+    });
+    tag.append(remove);
+    categoryBox.append(tag);
+  }
+}
+async function saveTaskOrganization(card, state) {
+  const response = await fetch('/api/authors/' + encodeURIComponent(card.dataset.authorId) + '/organization', {
+    method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(state)
+  });
+  const result = await response.json();
+  if (!response.ok) return alert(result.error || '博主管理信息保存失败');
+  const saved = await fetch('/api/authors/' + encodeURIComponent(card.dataset.authorId) + '/organization');
+  card.dataset.organization = JSON.stringify(await saved.json());
+  renderTaskOrganization(card);
+}
+function setupTaskAuthorControls(card) {
+  const controls = document.createElement('div');
+  controls.className = 'task-author-controls';
+  const favorite = document.createElement('label');
+  favorite.innerHTML = '<input type="checkbox" data-favorite> 特别喜欢';
+  favorite.querySelector('input').onchange = event => saveTaskOrganization(card, {
+    ...cardOrganization(card), favorite:event.target.checked
+  });
+  const evaluate = document.createElement('button');
+  evaluate.type = 'button';
+  evaluate.className = 'btn btn-sm';
+  evaluate.textContent = '博主评价';
+  evaluate.onclick = () => evaluateTaskAuthor(card.dataset.authorId);
+  const category = document.createElement('select');
+  category.dataset.categorySelect = '';
+  category.innerHTML = '<option value="">添加分类…</option>' +
+    taskCategories.map(item => '<option value="' + escapeTask(item.category_id) + '">' +
+      escapeTask(item.name) + '</option>').join('');
+  const rating = document.createElement('select');
+  rating.dataset.ratingSelect = '';
+  rating.setAttribute('aria-label','分类星级');
+  rating.innerHTML = [5,4,3,2,1].map(value => '<option value="' + value + '">' + value + ' 星</option>').join('');
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'btn btn-sm';
+  add.textContent = '添加分类';
+  add.onclick = () => {
+    if (!category.value) return;
+    const categories = cardOrganization(card).categories.filter(item => item.category_id !== Number(category.value));
+    categories.push({category_id:Number(category.value),rating:Number(rating.value)});
+    saveTaskOrganization(card, {...cardOrganization(card),categories});
+  };
+  const assigned = document.createElement('div');
+  assigned.className = 'task-author-categories';
+  controls.querySelectorAll('input,select,button').forEach(input => input.disabled = true);
+  controls.append(favorite,evaluate,category,rating,add,assigned);
+  card.append(controls);
+  card.dataset.organizationLoaded = 'loading';
+  fetch('/api/authors/' + encodeURIComponent(card.dataset.authorId) + '/organization')
+    .then(response => response.json())
+    .then(state => {
+      if (!card.isConnected) return;
+      card.dataset.organization = JSON.stringify(state);
+      card.dataset.organizationLoaded = 'yes';
+      controls.querySelectorAll('input,select,button').forEach(input => input.disabled = false);
+      renderTaskOrganization(card);
+    })
+    .catch(error => {
+      if (!card.isConnected) return;
+      card.dataset.organizationLoaded = 'error';
+      controls.querySelectorAll('input,select,button').forEach(input => input.disabled = false);
+      alert(error.message);
+    });
+}
+async function evaluateTaskAuthor(authorId) {
+  const response = await fetch('/api/review/dimensions');
+  const dimensions = (await response.json()).filter(item => item.target_type === 'author' && item.is_active);
+  if (!dimensions.length) return alert('请先在「评价维度」创建博主评价维度');
+  const selected = prompt('选择博主评价维度编号：' + String.fromCharCode(10) +
+    dimensions.map(item => item.dimension_id + '. ' + item.name + (item.definition ? '：' + item.definition : '')).join(String.fromCharCode(10)));
+  const dimension = dimensions.find(item => item.dimension_id === Number(selected));
+  if (!dimension) return;
+  const answer = prompt(dimension.answer_type === 'rating' ? '给「' + dimension.name + '」打 1–5 星' : '填写「' + dimension.name + '」评价');
+  if (answer === null) return;
+  const value = dimension.answer_type === 'rating' ? Number(answer) : answer.trim();
+  if (dimension.answer_type === 'rating' && (!Number.isInteger(value) || value < 1 || value > 5)) return alert('星级必须为 1 到 5');
+  if (dimension.answer_type === 'text' && !value) return alert('评价不能为空');
+  const note = prompt('补充描述，可留空') || '';
+  const saved = await fetch('/api/review/evaluations', {method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({target_type:'author',target_id:authorId,dimension_id:dimension.dimension_id,value,note,status:'rated',source:'manual'})});
+  const result = await saved.json();
+  if (!saved.ok) alert(result.error || '评价保存失败');
+  else alert('评价已保存');
+}
 function renderTaskAuthors(taskId, authors) {
   const cards = document.getElementById('task-author-cards');
   if (cards.dataset.taskId !== taskId || !authors.length) {
@@ -3228,6 +3431,9 @@ function renderTaskAuthors(taskId, authors) {
     if (card.dataset.statusHtml !== status) {
       card.firstElementChild.innerHTML = status;
       card.dataset.statusHtml = status;
+    }
+    if (author.has_archive && !author.deleted_at && !card.querySelector('.task-author-controls')) {
+      setupTaskAuthorControls(card);
     }
     const media = card.querySelector('.task-author-media');
     if (author.has_folder && !author.deleted_at) {
@@ -3284,6 +3490,10 @@ async function viewTask(id, cardsOnly=false) {
   if (retry) retry.onclick = () => retrySelected(id).catch(error => alert(error.message));
 }
 async function loadTasks() {
+  if (!taskCategoriesLoaded) {
+    taskCategories = await taskJson('/api/categories');
+    taskCategoriesLoaded = true;
+  }
   const [status, tasks] = await Promise.all([taskJson('/api/status?log=0'), taskJson('/api/tasks')]);
   const box = document.getElementById('current-task');
   box.innerHTML = (status.running ? '<span class="spinner"></span>' : '') + escapeTask(status.message) +
