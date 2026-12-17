@@ -23,6 +23,8 @@ from .site import (Ambiguous, BrowserDisconnected, Missing, SiteError, Stopped, 
 LOCK = threading.Lock()
 PAUSE = threading.Event()
 PROGRESS = {"id": None, "log": "", "message": "空闲"}
+RANDOM_ACCOUNT_CONFIRM = threading.Event()
+RANDOM_ACCOUNT_CONFIRM_TASK = None
 IDLE_AUTHOR_STATES = {"no_updates", "complete", "preview", "skipped", "registered", "ignored", "approved", "not_due"}
 RESUME_AUTHOR_STATES = {"interrupted", "failed", "running", "waiting"}
 COMPLETED_AUTHOR_STATES = {"complete", "registered", "preview", "approval", "threshold_met",
@@ -63,7 +65,45 @@ def log(message):
 
 def status():
     return {"running": LOCK.locked(), "task_id": PROGRESS["id"], "log": PROGRESS["log"],
-            "message": PROGRESS["message"]}
+            "message": PROGRESS["message"],
+            "waiting_random_account": PROGRESS["message"].startswith("随机增量更新等待账号确认")}
+
+
+def confirm_random_account(task_id):
+    if not LOCK.locked() or PROGRESS.get("id") != task_id or RANDOM_ACCOUNT_CONFIRM_TASK != task_id:
+        raise ValueError("当前没有等待账号确认的随机增量更新任务")
+    RANDOM_ACCOUNT_CONFIRM.set()
+
+
+def wait_for_random_update_account(site, task_id, expected_id):
+    """Verify account identity, then wait for explicit user confirmation on mismatch."""
+    global RANDOM_ACCOUNT_CONFIRM_TASK
+    RANDOM_ACCOUNT_CONFIRM.clear()
+    RANDOM_ACCOUNT_CONFIRM_TASK = task_id
+    # Load the site once to identify the current account. Re-navigating while
+    # waiting would interrupt the user's manual account switch/login flow.
+    site.navigate("/", delay=500)
+    actual_id = site.current_account_id()
+    if actual_id and expected_id and actual_id == expected_id:
+        log(f"随机增量更新账号校验通过 · {actual_id}")
+        RANDOM_ACCOUNT_CONFIRM_TASK = None
+        return actual_id
+    expected_label = expected_id or "尚未设置"
+    actual_label = actual_id or "未识别到已登录账号"
+    log(f"随机增量更新等待账号确认 · 设置账号 {expected_label} · 当前账号 {actual_label}。请切换到目标账号后，在本任务页点击确认")
+    while True:
+        check_stop()
+        if RANDOM_ACCOUNT_CONFIRM.wait(timeout=0.5):
+            RANDOM_ACCOUNT_CONFIRM.clear()
+            site.navigate("/", delay=500)
+            actual_id = site.current_account_id()
+            if not actual_id:
+                log("仍未识别到已登录账号，请确认快手已登录后再点确认")
+                continue
+            legacy.set_config("random_update_account_id", actual_id)
+            log(f"用户确认使用当前登录账号 · {actual_id} · 已回填随机增量更新账号设置")
+            RANDOM_ACCOUNT_CONFIRM_TASK = None
+            return actual_id
 
 
 def _checkpoint_row(conn, task_id):
@@ -260,13 +300,15 @@ def result(task_id, input_id, state, message=None, **values):
             log(f"{input_id} · {values['message']}")
 
 
-def policy(input_id, likes=False, fresh=False):
+def policy(input_id, likes=False, fresh=False, allow_pending=False):
     with db() as conn:
         author_id, alias, identity, author = identities(conn, input_id)
         profile = identity.get("profile_id") if alias.get("kind") != "historical" else None
         dead = unavailable(conn, input_id, profile)
         if dead:
             return author_id, f"主页不可用 ID：{dead['reason']}"
+        if author.get("need_confirm") and not allow_pending:
+            return author_id, "已在待确认队列，等待人工批准或排除"
         if likes and excluded(conn, input_id, author_id):
             return author_id, "已排除喜欢列表提取"
         if likes and identity.get("tracking") == "archive":
@@ -349,6 +391,9 @@ def liked_entries(site, params, task_id):
             if anchor in seen:
                 continue
             seen.add(anchor)
+            if reason and "待确认队列" in reason:
+                log(f"喜欢列表第 {position} 条 · {input_id} 已在待确认队列，跳过且不访问主页")
+                continue
             entry = {"id": input_id, "name": author.get("name", ""), "position": position}
             begin(task_id, {**entry, "anchor": anchor})
             if reason:
@@ -370,7 +415,7 @@ def liked_entries(site, params, task_id):
         raise SiteError(f"继续目标博主 {resume_input_id} 已不在当前喜欢列表，任务停止以免跳过该博主")
 
 
-def scan(site, profile, first, since="", targets=None, on_page=None):
+def scan(site, profile, first, since="", targets=None, on_page=None, max_found=None):
     found = {}
     complete = True
     error = ""
@@ -406,6 +451,9 @@ def scan(site, profile, first, since="", targets=None, on_page=None):
             else:
                 log(f"{profile} · 已找到 {len(found)}/{len(targets)} 条待续传作品")
             if targets is not None and targets <= found.keys():
+                break
+            if max_found is not None and len(found) > max_found:
+                log(f"{profile} · 增量范围已超过阈值 {max_found}，停止继续翻页并转入待确认")
                 break
     except BrowserDisconnected:
         raise
@@ -566,7 +614,18 @@ def process(site, task_id, entry, params, kind, processed):
     with db() as conn:
         anchor, _, _, _ = identities(conn, entry.get("anchor", input_id))
     if kind == "likes" and not params.get("download"):
-        register(input_id, anchor, None, entry.get("name", ""))
+        # Extraction-only jobs can still perform the optional recommendation
+        # warm-up. Use the first returned page as the sample and do not turn
+        # this into a full archive scan just for browsing behaviour.
+        if params.get("warmup"):
+            anchor, profile, name, first = resolve(
+                site, input_id, force=entry.get("force", False), chosen=entry.get("chosen"),
+                anchor=entry.get("anchor"), folder=entry.get("folder"),
+                use_folder=entry.get("use_folder", False))
+            site.warmup_works(profile, first.get("list", []) if isinstance(first, dict) else [])
+            register(input_id, anchor, profile, name or entry.get("name", ""))
+        else:
+            register(input_id, anchor, None, entry.get("name", ""))
         if params.get("favorite"):
             legacy.set_favorite(anchor)
         result(task_id, input_id, "registered", "从喜欢列表登记", author_id=anchor)
@@ -576,6 +635,14 @@ def process(site, task_id, entry, params, kind, processed):
         site, input_id, force=entry.get("force", False), chosen=entry.get("chosen"),
         anchor=entry.get("anchor"), folder=entry.get("folder"), use_folder=entry.get("use_folder", False))
     result(task_id, input_id, "running", author_id=anchor, profile_id=profile, name=name)
+    if kind == "random_update" and params.get("auto_follow"):
+        try:
+            follow_result = site.follow_if_needed(profile)
+            log(f"{input_id} · 自动关注 · {follow_result}")
+        except Stopped:
+            raise
+        except Exception as exc:
+            log(f"{input_id} · 自动关注失败（不影响作品提取）· {exc}")
     if anchor in processed:
         result(task_id, input_id, "skipped", "任务已处理同一博主", author_id=anchor)
         return False
@@ -590,6 +657,12 @@ def process(site, task_id, entry, params, kind, processed):
     since = params.get("since")
     if since is None:
         checked = identity.get("baseline") or author.get("last_checked")
+        if not checked and kind == "random_update":
+            with db() as conn:
+                checked = conn.execute("SELECT MAX(downloaded_at) FROM works WHERE author_id=?",
+                                       (anchor,)).fetchone()[0]
+            if checked:
+                log(f"{input_id} · 未找到完整检查基准，使用数据库最近下载时间 {checked[:10]} 作为随机更新起点")
         since = checked[:10] if checked else None
         if since is None and not (author.get("folder_path") or author.get("downloaded_count")):
             since = ""
@@ -626,10 +699,6 @@ def process(site, task_id, entry, params, kind, processed):
                author_id=anchor, name=name, folder=author.get("folder_path"))
         return True
     result(task_id, input_id, "running", author_id=anchor, name=name, since=since)
-    if targets is None:
-        log(f"{input_id} · 开始检查作品，起始日期 {since or '不限'}")
-    else:
-        log(f"{input_id} · 开始查找 {len(targets)} 条待续传作品")
     def persist_discovery(discovered):
         with db() as conn:
             conn.executemany("""INSERT OR IGNORE INTO ks_task_work(task_id,input_id,work_id,published,state)
@@ -637,19 +706,86 @@ def process(site, task_id, entry, params, kind, processed):
                              [(task_id, input_id, work_id, published) for work_id, published in discovered])
 
     record_scan_start(task_id, input_id, anchor)
-    found, complete, error = scan(site, profile, first, since or "", targets, persist_discovery)
-    log(f"{input_id} · 时间范围内找到 {len(found)} 条作品" + (f" · {error}" if error else ""))
     threshold = int(legacy.get_config("works_confirm_threshold", "400"))
+    archived_before = bool(author.get("folder_path") or author.get("downloaded_count") or
+                           identity.get("baseline") or author.get("last_checked"))
+    if (targets is None and not entry.get("approved") and not archived_before and
+            isinstance(first, dict) and first.get("total_count") is not None and
+            first["total_count"] > threshold):
+        register(input_id, anchor, profile, name, author.get("folder_path"))
+        with db() as conn:
+            conn.execute("UPDATE authors SET need_confirm=1,works_count=? WHERE id=?",
+                         (first["total_count"], anchor))
+        result(task_id, input_id, "approval",
+               f"主页显示 {first['total_count']} 条作品，超过阈值 {threshold}，未开始分页扫描",
+               author_id=anchor, found=first["total_count"])
+        return True
+    if targets is None:
+        log(f"{input_id} · 开始检查作品，起始日期 {since or '不限'}")
+    else:
+        log(f"{input_id} · 开始查找 {len(targets)} 条待续传作品")
+    found, complete, error = scan(site, profile, first, since or "", targets, persist_discovery,
+                                  max_found=threshold if targets is None and not entry.get("approved") else None)
+    log(f"{input_id} · 时间范围内找到 {len(found)} 条作品" + (f" · {error}" if error else ""))
+    if (params.get("warmup") or (kind == "random_update" and params.get("auto_like"))) and complete and found:
+        # Keep this separate from archive/download success. The purpose is
+        # account browsing behaviour, and a CDN/detail-page issue is harmless.
+        works = [item for _, (_, item) in found.items()]
+        if kind == "random_update":
+            account_id = site.current_account_id()
+            like_count = 0
+            liked_before = False
+            if not account_id:
+                log(f"{input_id} · 无法识别当前登录账号，本轮只回温，不点赞")
+            elif not params.get("auto_like"):
+                log(f"{input_id} · 已关闭自动点赞，本轮只回温")
+            else:
+                with db() as conn:
+                    liked_before = bool(conn.execute(
+                        "SELECT 1 FROM ks_author_like WHERE account_id=? AND author_id=?",
+                        (account_id, anchor)).fetchone())
+                    if not liked_before and any(item.get("liked") for item in works):
+                        conn.execute("INSERT OR IGNORE INTO ks_author_like VALUES (?,?,?,'detected')",
+                                     (account_id, anchor, now()))
+                        liked_before = True
+                if liked_before:
+                    log(f"{input_id} · 当前账号 {account_id} 已有该博主点赞记录，本轮不重复点赞")
+                else:
+                    like_min = max(1, int(params.get("like_min", 1)))
+                    like_max = max(like_min, int(params.get("like_max", 2)))
+                    like_count = random.randint(like_min, like_max)
+                    log(f"{input_id} · 当前账号 {account_id} 尚未点赞该博主，准备点赞 {like_count} 个随机作品")
+            warmup_count = int(params.get("warmup_count", 2)) if params.get("warmup") else 0
+            if like_count:
+                warmup_count = max(warmup_count, like_count)
+            outcome = site.warmup_works(
+                profile, works, count=warmup_count or 1,
+                seconds=int(params.get("warmup_seconds", 20)) if params.get("warmup") else 0,
+                like_count=like_count)
+            if account_id and (outcome.get("liked") or outcome.get("already_liked")):
+                with db() as conn:
+                    conn.execute("INSERT OR IGNORE INTO ks_author_like VALUES (?,?,?,'task')",
+                                 (account_id, anchor, now()))
+        else:
+            site.warmup_works(profile, works)
     if complete and targets is None and len(found) > threshold and not entry.get("approved"):
         with db() as conn:
             conn.execute("UPDATE authors SET need_confirm=1,works_count=? WHERE id=?", (len(found), anchor))
-        result(task_id, input_id, "approval", f"范围内发现 {len(found)} 条作品，超过阈值 {threshold}",
-               found=len(found))
+        result(task_id, input_id, "approval",
+               f"增量范围已确认至少 {threshold + 1} 条作品，超过阈值 {threshold}，已停止后续分页",
+               found=threshold + 1)
         return True
     folder_path = author.get("folder_path")
     folder = Path(folder_path) if folder_path else archive_root() / legacy.sanitize_dirname(f"{name or anchor} {anchor}")
     if folder_path and (not folder.is_absolute() or not folder.is_dir()):
-        raise SiteError(f"已登记的目录目前不可用：{folder}")
+        old_folder = str(folder)
+        root = archive_root()
+        folder = root / legacy.sanitize_dirname(f"{name or anchor} {anchor}")
+        log(f"{input_id} · 已登记目录不可用 · {old_folder} · 改用新目录 {folder}")
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SiteError(f"旧目录不可用，且无法创建当前下载根目录 {root} · {exc}") from exc
     folder.mkdir(parents=True, exist_ok=True)
     register(input_id, anchor, profile, name, str(folder))
     log(f"{input_id} · 正在核对本地文件并生成下载清单")
@@ -756,7 +892,6 @@ def run(task_id, kind, params):
             else:
                 with db() as conn:
                     anchor, _, _, author = identities(conn, entry.get("anchor", entry["id"]))
-            begin(task_id, {**entry, "anchor": anchor, "name": entry.get("name") or author.get("name")})
             if kind == "tracking":
                 if identity.get("tracking") != "track":
                     result(task_id, entry["id"], "skipped", "已退出追更名单", author_id=anchor)
@@ -766,9 +901,12 @@ def run(task_id, kind, params):
                     result(task_id, entry["id"], "not_due",
                            f"下次可检查 {due:%Y-%m-%d %H:%M:%S}", author_id=anchor)
                     continue
-            anchor, reason = policy(entry["id"])
+            anchor, reason = policy(entry["id"], allow_pending=entry.get("approved", False))
             anchor = entry.get("anchor", anchor)
-            if reason and not entry.get("force"):
+            if reason and "待确认队列" in reason:
+                log(f"{entry['id']} · 已在待确认队列，跳过且不访问主页")
+            elif reason and not entry.get("force"):
+                begin(task_id, {**entry, "anchor": anchor, "name": entry.get("name") or author.get("name")})
                 result(task_id, entry["id"], "unavailable", reason, author_id=anchor)
             elif anchor in seen:
                 if any(item["id"] == entry["id"] for item in ready):
@@ -776,11 +914,17 @@ def run(task_id, kind, params):
                 result(task_id, entry["id"], "skipped", "任务已包含同一博主", author_id=anchor)
             else:
                 seen.add(anchor)
+                begin(task_id, {**entry, "anchor": anchor, "name": entry.get("name") or author.get("name")})
                 ready.append(entry)
         if ready or kind == "likes":
             if kind != "likes":
                 log(f"本轮有 {len(ready)} 位博主待处理")
             with session(params.get("port", 9222), log, params.get("headless", False)) as (site, _):
+                if kind == "random_update":
+                    expected_account = (params.get("random_update_account_id") or
+                                        legacy.get_config("random_update_account_id", "")).strip()
+                    account_id = wait_for_random_update_account(site, task_id, expected_account)
+                    params["random_update_account_id"] = account_id
                 iterator = liked_entries(site, params, task_id) if kind == "likes" else iter(ready)
                 value = None
                 processed = set()
@@ -847,6 +991,10 @@ def run(task_id, kind, params):
         log(f"任务中断 · {fatal}")
     finally:
         try:
+            global RANDOM_ACCOUNT_CONFIRM_TASK
+            if RANDOM_ACCOUNT_CONFIRM_TASK == task_id:
+                RANDOM_ACCOUNT_CONFIRM_TASK = None
+                RANDOM_ACCOUNT_CONFIRM.clear()
             with db() as conn:
                 conn.execute("UPDATE ks_task_author SET state='interrupted' WHERE task_id=? AND state='running'", (task_id,))
                 if fatal:

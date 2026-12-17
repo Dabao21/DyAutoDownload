@@ -9,6 +9,24 @@
   <label>作品量待确认阈值 <input type="number" name="works_confirm_threshold" value="{{ settings.works_confirm_threshold }}" min="1"></label>
   <label>前 N 位跳过最近已检查的天数 <input type="number" name="liked_update_days" value="{{ settings.liked_update_days }}" min="1" max="365"></label>
   <label>追更检查间隔（天） <input type="number" name="tracking_update_days" value="{{ settings.tracking_update_days }}" min="1" max="365" required></label>
+  <label>随机增量更新间隔（天） <input type="number" name="random_update_days" value="{{ settings.random_update_days or '30' }}" min="1" max="36500" required></label>
+  <label>随机增量更新账号主页 ID <input name="random_update_account_id" value="{{ settings.random_update_account_id or '' }}" placeholder="首次可留空，任务中确认当前登录账号"></label>
+  <p class="muted">任务会核对当前登录账号。账号不一致时暂停在任务页等待你切换账号并确认，确认后会把实际登录 ID 保存到这里。</p>
+  <h3>随机更新时的浏览行为</h3>
+  <label><input type="checkbox" name="random_update_warmup_enabled" {% if settings.random_update_warmup_enabled != '0' %}checked{% endif %}> 开启默认回温</label>
+  <div class="row">
+    <label>随机打开作品数 <input type="number" name="random_update_warmup_count" value="{{ settings.random_update_warmup_count or '2' }}" min="1" max="20"></label>
+    <label>每个作品停留秒数 <input type="number" name="random_update_warmup_seconds" value="{{ settings.random_update_warmup_seconds or '20' }}" min="1" max="600"></label>
+  </div>
+  <label><input type="checkbox" name="random_update_auto_like" {% if settings.random_update_auto_like != '0' %}checked{% endif %}> 自动点赞（每个博主每个账号只执行一次）</label>
+  <div class="row">
+    <label>点赞最少数 <input type="number" name="random_update_like_min" value="{{ settings.random_update_like_min or '1' }}" min="1" max="20"></label>
+    <label>点赞最多数 <input type="number" name="random_update_like_max" value="{{ settings.random_update_like_max or '2' }}" min="1" max="20"></label>
+  </div>
+  <label><input type="checkbox" name="random_update_auto_follow" {% if settings.random_update_auto_follow == '1' %}checked{% endif %}> 自动关注当前账号尚未关注的博主</label>
+  <p class="muted">回温和点赞沿用当前随机更新行为作为默认值。自动关注是新增操作，默认关闭。修改后新启动的随机更新任务生效。</p>
+  <label>任务记录保留天数 <input type="number" name="task_retention_days" value="{{ settings.task_retention_days if settings.task_retention_days is not none else '30' }}" min="0" max="36500" required></label>
+  <p class="muted">超过此天数且没有待续传或待确认内容的已结束任务会被清理。填 0 表示永不自动清理。</p>
   <button class="primary">保存</button>
 </form>
 <p><a href="/legacy/settings">翻页延迟与旧标签设置</a></p>

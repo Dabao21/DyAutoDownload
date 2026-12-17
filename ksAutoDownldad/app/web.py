@@ -319,14 +319,61 @@ def pending_page():
 @app.post("/api/pending/<author_id>/download")
 def api_pending_download(author_id):
     data = request.get_json() or {}
-    return ks_ui.job_link(ks_tasks.launch("recall", {"entries": [{"id": ks_ui.parse_id(author_id), "approved": True}],
-                 "since": ks_ui.since_param(data), "port": ks_ui.config_int(data, "cdp_port", 9222, 0, 65535)}))
+    value = ks_ui.parse_id(author_id)
+    with db() as conn:
+        anchor, _, _, _ = ks_ui.identities(conn, value)
+        row = conn.execute("""SELECT * FROM ks_task_author WHERE author_id=? AND state='approval'
+                            ORDER BY task_id DESC LIMIT 1""", (anchor,)).fetchone()
+    entry = {"id": value, "anchor": anchor, "approved": True}
+    if row:
+        entry.update(approval_task=row["task_id"], source_id=row["input_id"])
+    return ks_ui.job_link(ks_tasks.launch("recall", {"entries": [entry],
+                 "since": None if row else ks_ui.since_param(data),
+                 "port": ks_ui.config_int(data, "port", 9222, 0, 65535), "workers": 4}))
 
 
 @app.post("/api/pending/<author_id>/ignore")
 def api_pending_ignore(author_id):
     clear_need_confirm(author_id)
     return jsonify(ok=True)
+
+
+@app.post("/api/pending/approve")
+def api_pending_approve_batch():
+    data = request.get_json() or {}
+    selected = data.get("ids") or []
+    if not isinstance(selected, list) or not selected:
+        raise ValueError("请先勾选要批准的博主")
+    entries = []
+    with db() as conn:
+        for value in {ks_ui.parse_id(item) for item in selected}:
+            anchor, _, _, _ = ks_ui.identities(conn, value)
+            row = conn.execute("""SELECT * FROM ks_task_author WHERE author_id=? AND state='approval'
+                                ORDER BY task_id DESC LIMIT 1""", (anchor,)).fetchone()
+            if row:
+                entries.append({"id": row["input_id"], "anchor": anchor, "approved": True,
+                                "approval_task": row["task_id"], "source_id": row["input_id"]})
+    if not entries:
+        raise ValueError("所选博主已不在待确认队列")
+    params = {"entries": entries, "since": None, "port": ks_ui.config_int(data, "port", 9222, 0, 65535),
+              "workers": 4, "preview": False, "warmup": False}
+    return ks_ui.job_link(ks_tasks.launch("recall", params))
+
+
+@app.post("/api/pending/<author_id>/exclude")
+def api_pending_exclude(author_id):
+    value = ks_ui.parse_id(author_id)
+    with db() as conn:
+        anchor, _, _, _ = ks_ui.identities(conn, value)
+        conn.execute("INSERT OR IGNORE INTO ks_excluded(id) VALUES (?)", (anchor,))
+        task_ids = {row[0] for row in conn.execute(
+            "SELECT task_id FROM ks_task_author WHERE author_id=? AND state='approval'", (anchor,))}
+        conn.execute("""UPDATE ks_task_author SET state='ignored',message='已加入喜欢列表排除名单'
+                     WHERE author_id=? AND state='approval'""", (anchor,))
+        conn.execute("UPDATE authors SET need_confirm=0 WHERE id=?", (anchor,))
+        for task_id in task_ids:
+            ks_tasks.reconcile(conn, {task_id})
+    return jsonify(ok=True, message="已加入喜欢列表排除名单，并移出待确认队列")
 
 
 # ========== 标签/类型管理 API ==========

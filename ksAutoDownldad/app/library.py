@@ -71,6 +71,10 @@ CREATE TABLE IF NOT EXISTS ks_author_rating (
     author_id TEXT NOT NULL, name TEXT NOT NULL, stars INTEGER CHECK(stars BETWEEN 1 AND 5),
     note TEXT, PRIMARY KEY(author_id,name)
 );
+CREATE TABLE IF NOT EXISTS ks_author_like (
+    account_id TEXT NOT NULL, author_id TEXT NOT NULL, liked_at TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'manual_init', PRIMARY KEY(account_id,author_id)
+);
 """
 
 
@@ -91,6 +95,8 @@ def db():
 def init(recover=False):
     legacy.init_db()
     with db() as conn:
+        likes_table_existed = bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ks_author_like'").fetchone())
         conn.executescript(SCHEMA)
         for table, columns in (
             ("ks_task", {"log": "TEXT NOT NULL DEFAULT ''", "checkpoint_input_id": "TEXT",
@@ -108,6 +114,12 @@ def init(recover=False):
             SELECT id,id,CASE WHEN id <> '' AND id NOT GLOB '*[^0-9]*'
             THEN 'numeric' ELSE 'imported' END FROM authors
         """)
+        # Seed the archive only once, when this relationship table is first
+        # introduced. Re-running init() must not mark later authors as liked.
+        if not likes_table_existed:
+            conn.execute("""INSERT OR IGNORE INTO ks_author_like(account_id,author_id,liked_at,source)
+                         SELECT '3xs57fq36w77qny',id,COALESCE(NULLIF(first_seen,''),?), 'manual_init'
+                         FROM authors""", (now(),))
         if recover:
             conn.execute("UPDATE ks_task SET state='interrupted',ended_at=? WHERE state='running'", (now(),))
             conn.execute("UPDATE ks_task_author SET state='interrupted' WHERE state='running'")
@@ -115,7 +127,13 @@ def init(recover=False):
 
 
 def cleanup():
-    cutoff = (datetime.now() - timedelta(days=30)).isoformat(timespec="seconds")
+    try:
+        retention_days = int(legacy.get_config("task_retention_days", "30"))
+    except (TypeError, ValueError):
+        retention_days = 30
+    if retention_days <= 0:
+        return
+    cutoff = (datetime.now() - timedelta(days=retention_days)).isoformat(timespec="seconds")
     with db() as conn:
         ids = conn.execute("""
             SELECT id FROM ks_task WHERE ended_at < ? AND state NOT IN ('interrupted','stopped')

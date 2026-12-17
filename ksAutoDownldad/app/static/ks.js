@@ -36,8 +36,11 @@
     const data = {};
     for (const element of form.elements) {
       if (!element.name) continue;
-      if (element.type === "checkbox") data[element.name] = element.checked;
-      else data[element.name] = element.value;
+      const value = element.type === "checkbox" ? element.checked : element.value;
+      if (Object.hasOwn(data, element.name)) {
+        if (!Array.isArray(data[element.name])) data[element.name] = [data[element.name]];
+        data[element.name].push(value);
+      } else data[element.name] = value;
     }
     return data;
   }
@@ -76,6 +79,9 @@
     const button = form.querySelector("button");
     if (tracking && button.disabled) return;
     const action = parseForm(form);
+    if (form.id === "pending-batch") {
+      action.ids = [...form.querySelectorAll('input[name="ids"]:checked')].map(input => input.value);
+    }
     if (tracking) button.disabled = form.elements.value.disabled = true;
     try {
       const result = await postForm(form, action);
@@ -87,6 +93,12 @@
     finally {
       if (tracking) button.disabled = form.elements.value.disabled = false;
     }
+  });
+
+  document.addEventListener("change", event => {
+    if (!event.target.matches("[data-select-all]")) return;
+    const form = event.target.form;
+    form?.querySelectorAll('input[name="ids"]').forEach(input => { input.checked = event.target.checked; });
   });
 
   document.addEventListener("click", async event => {
@@ -331,6 +343,8 @@
       try {
         const data = await api("/api/library/status");
         if (data.task_id === Number(taskLog.dataset.task)) {
+          const accountConfirm = document.getElementById("confirm-random-account");
+          if (accountConfirm) accountConfirm.hidden = !data.waiting_random_account;
           if (liveStatus.textContent !== data.message) liveStatus.textContent = data.message;
           if (taskLog.textContent !== data.log) {
             const atBottom = taskLog.scrollHeight - taskLog.scrollTop - taskLog.clientHeight < 12;

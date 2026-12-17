@@ -9,6 +9,7 @@
 {% endif %}
 {% if job.state == 'running' %}
 <div class="toolbar">
+{% if job.kind == 'random_update' %}<button id="confirm-random-account" class="primary" hidden data-action="{{ endpoint }}" data-payload='{"action":"confirm_random_account"}'>我已登录目标账号，确认并更新账号设置</button>{% endif %}
 <button data-action="{{ url_for('ks_task_action',task_id=job.id) }}" data-payload='{"action":"pause"}'>暂停</button>
 <button data-action="{{ url_for('ks_task_action',task_id=job.id) }}" data-payload='{"action":"resume"}'>继续</button>
 <button data-action="{{ url_for('ks_stop',task_id=job.id) }}">停止</button></div>

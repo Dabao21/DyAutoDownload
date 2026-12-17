@@ -326,6 +326,17 @@ class Site:
         empty_shell = re.search(r"(?m)^0\s*粉丝\s*0\s*关注\s*0\s*作品(?:\s|$)", body) and "没有作品" in body
         self.log(f"{profile_id} · 正在读取作品列表第 1 页")
         data = self.public_page("public", profile_id, missing_profile=bool(empty_shell))
+        # The profile page exposes the total count even though the public works
+        # endpoint only returns one cursor page.
+        count_match = re.search(r"(?m)^\s*([\d,.]+\s*[万亿wW]?)\s*作品\s*$", body)
+        if count_match:
+            raw = count_match.group(1).replace(",", "").replace(" ", "")
+            try:
+                multiplier = 10000 if raw.endswith(("万", "w", "W")) else 100000000 if raw.endswith("亿") else 1
+                data["total_count"] = int(float(raw.rstrip("万亿wW")) * multiplier)
+                self.log(f"{profile_id} · 主页作品总数 {data['total_count']}")
+            except ValueError:
+                pass
         name = next((item.get("author", {}).get("name") for item in data["list"]
                      if (item.get("author") or {}).get("name")), "")
         owners = {str(item["author"]["id"]) for item in data["list"]
@@ -333,6 +344,140 @@ class Site:
         if owners and owners != {profile_id}:
             raise SiteError(f"主页返回了不同的作者 ID：{', '.join(sorted(owners))}")
         return name, data
+
+    def current_account_id(self):
+        """Return the signed-in account ID reported by the live site."""
+        try:
+            value = self.page.evaluate("""() => window.__INITIAL_STATE__?.user?.userInfoQuery?.ownerInfo?.id || null""")
+        except Exception as exc:
+            raise_browser_disconnect("读取当前登录账号 ID 失败", exc)
+        if value and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", str(value)):
+            return str(value)
+        return None
+
+    def follow_if_needed(self, profile_id):
+        """Follow a creator only after an explicit random-update setting enables it."""
+        try:
+            state = self.page.evaluate(r"""async (profileId) => {
+              const response = await fetch(`/live_api/baseuser/userinfo/byid?principalId=${encodeURIComponent(profileId)}`,
+                {credentials: 'include'});
+              if (!response.ok) throw new Error(`读取关注状态失败 HTTP ${response.status}`);
+              const payload = await response.json();
+              const values = [];
+              const visit = (value) => {
+                if (!value || typeof value !== 'object') return;
+                for (const [key, item] of Object.entries(value)) {
+                  if (key.toLowerCase() === 'followstatus') values.push(String(item).toUpperCase());
+                  if (item && typeof item === 'object') visit(item);
+                }
+              };
+              visit(payload);
+              return {payload, statuses: values};
+            }""", profile_id)
+        except Exception as exc:
+            raise_browser_disconnect("读取博主关注状态失败", exc)
+        if any(value in {"FOLLOWING", "FOLLOWED", "1", "TRUE"} for value in state["statuses"]):
+            return "当前账号已关注，未重复操作"
+        if not any(value in {"UN_FOLLOWED", "UNFOLLOWED", "0", "FALSE"} for value in state["statuses"]):
+            raise SiteError("快手没有返回可识别的关注状态，已跳过关注操作")
+        try:
+            result = self.page.evaluate(r"""async (profileId) => {
+              const response = await fetch(`/live_api/baseuser/userinfo/follow/change?principalId=${encodeURIComponent(profileId)}&type=1`,
+                {credentials: 'include'});
+              const text = await response.text();
+              if (!response.ok) throw new Error(`关注请求失败 HTTP ${response.status} ${text.slice(0, 200)}`);
+              let payload;
+              try { payload = JSON.parse(text); } catch { payload = text; }
+              return payload;
+            }""", profile_id)
+        except Exception as exc:
+            raise_browser_disconnect("执行关注操作失败", exc)
+        return f"已发送关注请求 · {str(result)[:200]}"
+
+    def like_work(self, profile_id, work_id):
+        """Like the currently opened work if it is not already liked."""
+        self.navigate(f"/u/{profile_id}/{work_id}", delay=1000)
+        control = self.page.locator(".swiper-slide-active .item.like").first
+        if control.count() == 0:
+            raise SiteError("作品页没有找到点赞控件")
+        unlike_icon = control.locator(".unlike-icon")
+        if unlike_icon.count() and unlike_icon.is_visible():
+            return "already_liked"
+        control.click(timeout=5000)
+        try:
+            self.page.wait_for_function("""() => {
+              const e=document.querySelector('.swiper-slide-active .item.like .unlike-icon');
+              return !!e && getComputedStyle(e).display !== 'none';
+            }""", timeout=5000)
+        except Exception:
+            raise SiteError("已点击作品点赞，但页面没有确认点赞成功")
+        return "liked"
+
+    def warmup_works(self, profile_id, works, count=2, seconds=20, like_count=0):
+        """Open a small random sample of works so the account sees normal browsing.
+
+        This is deliberately best-effort. A failed warm-up must never turn a
+        successful archive scan into a failed download task.
+        """
+        candidates = [item for item in works if item.get("id")]
+        if not candidates:
+            self.log(f"{profile_id} · 回温没有可打开的作品")
+            return {"opened": 0, "liked": [], "already_liked": []}
+        selected = random.sample(candidates, min(count, len(candidates)))
+        completed = 0
+        liked = []
+        already_liked = []
+        like_targets = set()
+        if like_count:
+            if any(item.get("liked") for item in selected):
+                already_liked = [str(item.get("id")) for item in selected if item.get("liked")]
+            else:
+                like_targets = {str(item.get("id")) for item in random.sample(
+                    selected, min(like_count, len(selected)))}
+        for index, item in enumerate(selected, 1):
+            check_stop()
+            work_id = str(item.get("id"))
+            owner = str((item.get("author") or {}).get("id") or profile_id)
+            try:
+                self.log(f"{profile_id} · 回温 {index}/{len(selected)} · 打开作品 {work_id}")
+                self.navigate(f"/u/{owner}/{work_id}", delay=1200)
+                video_count = self.page.locator("video").count()
+                if video_count:
+                    video = self.page.locator("video").first
+                    try:
+                        video.evaluate("""(v) => { v.muted = true; const p = v.play();
+                            if (p && p.catch) p.catch(() => {}); }""")
+                    except Exception:
+                        pass
+                    self.log(f"{profile_id} · 回温 {index}/{len(selected)} · 视频停留 {seconds} 秒")
+                else:
+                    self.log(f"{profile_id} · 回温 {index}/{len(selected)} · 图文停留 {seconds} 秒")
+                pause(seconds)
+                completed += 1
+                self.log(f"{profile_id} · 回温 {index}/{len(selected)} · 停留完成")
+                if work_id in like_targets:
+                    control = self.page.locator(".swiper-slide-active .item.like").first
+                    if control.count() == 0:
+                        raise SiteError("作品页没有找到点赞控件")
+                    if control.locator(".unlike-icon").count() and control.locator(".unlike-icon").is_visible():
+                        already_liked.append(work_id)
+                    else:
+                        control.click(timeout=5000)
+                        self.page.wait_for_function("""() => {
+                          const e=document.querySelector('.swiper-slide-active .item.like .unlike-icon');
+                          return !!e && getComputedStyle(e).display !== 'none';
+                        }""", timeout=5000)
+                        liked.append(work_id)
+                        self.log(f"{profile_id} · 回温 · 已点赞作品 {work_id}")
+            except Stopped:
+                raise
+            except Exception as exc:
+                self.log(f"{profile_id} · 回温 {index}/{len(selected)} 失败（已跳过）· {exc}")
+        try:
+            self.navigate(f"/profile/{profile_id}", delay=800)
+        except Exception as exc:
+            self.log(f"{profile_id} · 回温后返回主页失败（不影响任务）· {exc}")
+        return {"opened": completed, "liked": liked, "already_liked": already_liked}
 
     def search(self, numeric, known_name=""):
         self.log(f"正在搜索数字 ID {numeric} 对应的主页")

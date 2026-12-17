@@ -285,6 +285,34 @@ def tracking_batch(data):
     return [{"id": author_id} for _, author_id in due[:limit]]
 
 
+def random_update_batch(data):
+    limit = config_int(data, "count", 5, 1, 1000000)
+    days = int(legacy.get_config("random_update_days", "30"))
+    now = datetime.now()
+    candidates = []
+    with db() as conn:
+        rows = conn.execute(f"""SELECT a.id,a.need_confirm,i.profile_id,i.tracking,
+            COALESCE({CHECKED},(SELECT MAX(w.downloaded_at) FROM works w WHERE w.author_id=a.id)) AS checked
+            FROM authors a LEFT JOIN ks_identity i ON i.author_id=a.id
+            WHERE COALESCE(a.need_confirm,0)=0 AND COALESCE(i.tracking,'undecided')<>'archive'
+            ORDER BY a.id""").fetchall()
+        for row in rows:
+            anchor, alias, identity, author = identities(conn, row["id"])
+            profile = identity.get("profile_id") or row["id"]
+            checked = row["checked"]
+            if not profile or not checked or unavailable(conn, row["id"], profile):
+                continue
+            if excluded(conn, row["id"], anchor):
+                continue
+            due = tasks.next_tracking_check(checked, days)
+            if due and now < due:
+                continue
+            candidates.append({"id": profile, "anchor": anchor})
+    if not candidates:
+        return []
+    return random.sample(candidates, min(limit, len(candidates)))
+
+
 def register(app):
     @app.errorhandler(ValueError)
     def invalid(exc):
@@ -511,11 +539,12 @@ def register(app):
     def ks_start():
         data = request.get_json() or {}
         kind = data.get("kind", "recall")
-        if kind not in {"recall", "tracking", "likes", "verify"}:
+        if kind not in {"recall", "tracking", "likes", "verify", "random_update"}:
             raise ValueError("未知任务类型")
         params = {"port": config_int(data, "port", 9222, 0, 65535),
                   "workers": config_int(data, "workers", 4, 1, 16), "since": since_param(data),
-                  "preview": bool(data.get("preview")), "entries": []}
+                  "preview": bool(data.get("preview")),
+                  "warmup": bool(data.get("warmup")), "entries": []}
         if kind == "likes":
             my_id = parse_id(data.get("my_id", ""))
             scope = data.get("likes_scope")
@@ -535,6 +564,19 @@ def register(app):
             params["tracking_scope"] = "selected" if data.get("selected") else data["scope"]
             if not params["entries"]:
                 return jsonify(ok=True, message="所选范围内没有到期博主")
+        elif kind == "random_update":
+            params["entries"] = random_update_batch(data)
+            params["random_update_days"] = int(legacy.get_config("random_update_days", "30"))
+            params["random_update_account_id"] = legacy.get_config("random_update_account_id", "").strip()
+            params["warmup"] = legacy.get_config("random_update_warmup_enabled", "1") == "1"
+            params["warmup_count"] = int(legacy.get_config("random_update_warmup_count", "2"))
+            params["warmup_seconds"] = int(legacy.get_config("random_update_warmup_seconds", "20"))
+            params["auto_like"] = legacy.get_config("random_update_auto_like", "1") == "1"
+            params["like_min"] = int(legacy.get_config("random_update_like_min", "1"))
+            params["like_max"] = int(legacy.get_config("random_update_like_max", "2"))
+            params["auto_follow"] = legacy.get_config("random_update_auto_follow", "0") == "1"
+            if not params["entries"]:
+                return jsonify(ok=True, message="没有到期且符合条件的已归档博主")
         else:
             entries = data.get("entries") or [{"id": v} for v in re.split(r"[\s,，]+", data.get("ids", "").strip()) if v]
             for entry in entries:
@@ -622,6 +664,9 @@ def register(app):
                 raise ValueError("该任务当前不在运行")
             tasks.request_pause(action == "pause")
             return jsonify(ok=True, message="已请求暂停" if action == "pause" else "任务已继续")
+        if action == "confirm_random_account":
+            tasks.confirm_random_account(task_id)
+            return jsonify(ok=True, message="已收到确认，正在读取当前登录账号")
         if tasks.LOCK.locked() and action not in {"task_tracking", "task_favorite"}:
             raise ValueError("请等当前任务结束")
         with db() as conn:
@@ -786,7 +831,12 @@ def register(app):
     def ks_settings():
         return render_template("ks_settings.html", root=str(archive_root()),
                                settings={key: legacy.get_config(key) for key in
-                                         ("works_confirm_threshold", "liked_update_days", "tracking_update_days")},
+                                         ("works_confirm_threshold", "liked_update_days", "tracking_update_days",
+                                          "random_update_days", "random_update_account_id",
+                                          "random_update_warmup_enabled", "random_update_warmup_count",
+                                          "random_update_warmup_seconds", "random_update_auto_like",
+                                          "random_update_like_min", "random_update_like_max",
+                                          "random_update_auto_follow", "task_retention_days")},
                                **catalogue_data())
 
     @app.post("/api/library/settings")
@@ -799,8 +849,32 @@ def register(app):
         days = config_int(data, "liked_update_days", 7, 1, 365)
         tracking_days = config_int(data, "tracking_update_days",
                                    legacy.get_config("tracking_update_days", "7"), 1, 365)
+        random_days = config_int(data, "random_update_days",
+                                 legacy.get_config("random_update_days", "30"), 1, 36500)
+        account_id = str(data.get("random_update_account_id", "")).strip()
+        if account_id:
+            account_id = parse_id(account_id)
+        warmup_enabled = bool(data.get("random_update_warmup_enabled"))
+        warmup_count = config_int(data, "random_update_warmup_count", 2, 1, 20)
+        warmup_seconds = config_int(data, "random_update_warmup_seconds", 20, 1, 600)
+        auto_like = bool(data.get("random_update_auto_like"))
+        like_min = config_int(data, "random_update_like_min", 1, 1, 20)
+        like_max = config_int(data, "random_update_like_max", 2, like_min, 20)
+        auto_follow = bool(data.get("random_update_auto_follow"))
+        retention_days = config_int(data, "task_retention_days",
+                                    legacy.get_config("task_retention_days", "30"), 0, 36500)
         legacy.set_config("download_root", root)
         legacy.set_config("works_confirm_threshold", threshold)
         legacy.set_config("liked_update_days", days)
         legacy.set_config("tracking_update_days", tracking_days)
+        legacy.set_config("random_update_days", random_days)
+        legacy.set_config("random_update_account_id", account_id)
+        legacy.set_config("random_update_warmup_enabled", int(warmup_enabled))
+        legacy.set_config("random_update_warmup_count", warmup_count)
+        legacy.set_config("random_update_warmup_seconds", warmup_seconds)
+        legacy.set_config("random_update_auto_like", int(auto_like))
+        legacy.set_config("random_update_like_min", like_min)
+        legacy.set_config("random_update_like_max", like_max)
+        legacy.set_config("random_update_auto_follow", int(auto_follow))
+        legacy.set_config("task_retention_days", retention_days)
         return jsonify(ok=True)

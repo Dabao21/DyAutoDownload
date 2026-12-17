@@ -346,7 +346,16 @@ def init_db():
     default_configs = [
         ("liked_update_days", "7"),  # 博主超过N天没更新才重新提取
         ("tracking_update_days", "7"),
+        ("random_update_account_id", ""),  # 当前随机增量更新绑定的快手主页 ID
+        ("random_update_warmup_enabled", "1"),  # 随机更新时随机浏览少量作品
+        ("random_update_warmup_count", "2"),
+        ("random_update_warmup_seconds", "20"),
+        ("random_update_auto_like", "1"),  # 每位博主最多点赞一次
+        ("random_update_like_min", "1"),
+        ("random_update_like_max", "2"),
+        ("random_update_auto_follow", "0"),  # 新增关注动作默认关闭
         ("works_confirm_threshold", "400"),  # 作品数超过此值需人工确认
+        ("task_retention_days", "30"),  # 已结束任务记录保留天数，0=不自动清理
         ("clash_api_url", "http://127.0.0.1:9090"),  # Clash API地址
         ("clash_api_secret", ""),  # Clash API密钥(可选)
         ("clash_selector", ""),  # Clash代理选择器名称(空=自动检测)
